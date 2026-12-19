@@ -31,7 +31,7 @@ STATIC_DIR = BUNDLE_DIR / "app" / "static"
 store = LocalStore(RUNTIME_DIR, BUNDLE_DIR)
 provider = NeteaseProvider(store.session_file)
 
-app = FastAPI(title="歌单自动整理器 · Netease Playlist Organizer", version="2.1.0")
+app = FastAPI(title="歌单自动整理器 · Netease Playlist Organizer", version="2.2.0")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 # 仅允许本机页面与浏览器扩展向本地回环端口发起跨域请求（供 Chrome/Edge 插件一键传递登录态）
@@ -414,7 +414,7 @@ def enrich_wiki_for_songs(
     done = 0
     fetched = 0
     failed = 0
-    dirty = 0
+    pending_updates: Dict[str, Dict[str, Any]] = {}
     chunk_size = max(max_workers * 4, 12)
     try:
         with ThreadPoolExecutor(max_workers=max_workers) as ex:
@@ -430,18 +430,19 @@ def enrich_wiki_for_songs(
                     done += 1
                     if info is not None:
                         wiki_cache[sid] = info
+                        pending_updates[sid] = info
                         fetched += 1
-                        dirty += 1
                     else:
                         failed += 1
-                    if dirty >= checkpoint_every:
-                        store.save_wiki_cache(wiki_cache)
-                        dirty = 0
+                    if len(pending_updates) >= checkpoint_every:
+                        store.merge_wiki_cache(pending_updates)
+                        pending_updates.clear()
                     if on_progress:
                         on_progress(done, total, fetched, failed)
     finally:
-        if dirty > 0:
-            store.save_wiki_cache(wiki_cache)
+        if pending_updates:
+            store.merge_wiki_cache(pending_updates)
+            pending_updates.clear()
         for sess in created_sessions:
             try:
                 sess.close()
@@ -1674,7 +1675,7 @@ def index_page():
 @app.get("/api/ping")
 def api_ping():
     """供浏览器插件自动发现正在运行的本地控制台端口。"""
-    return {"ok": True, "app": "netease-playlist-organizer", "version": "2.1.0"}
+    return {"ok": True, "app": "netease-playlist-organizer", "version": "2.2.0"}
 
 
 # ---------- 核心概览、歌单体检与模板接口 ----------
@@ -2071,8 +2072,7 @@ def api_song_lyric(song_id: int):
     if wiki_entry is None:
         try:
             wiki_entry = provider.fetch_song_wiki(song_id)
-            wiki_cache[sid] = wiki_entry
-            store.save_wiki_cache(wiki_cache)
+            store.merge_wiki_cache({sid: wiki_entry})
         except Exception:
             wiki_entry = None
     wiki_out = (

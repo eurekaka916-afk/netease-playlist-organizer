@@ -41,6 +41,7 @@ class LocalStore:
         # 兼容 v1.x 的 config/llm_config.json 路径，优先读 data/llm_config.json
         self.llm_config_file = self.data_dir / "llm_config.json"
         self.legacy_llm_config_file = self.runtime_config_dir / "llm_config.json"
+        self._wiki_io_lock = threading.Lock()
 
     @staticmethod
     def _read_json(path: Path, default: Any) -> Any:
@@ -196,7 +197,18 @@ class LocalStore:
         return data if isinstance(data, dict) else {}
 
     def save_wiki_cache(self, cache: Dict[str, Dict[str, Any]]) -> None:
-        self._write_json(self.wiki_file, cache, private=False)
+        with self._wiki_io_lock:
+            self._write_json(self.wiki_file, cache, private=False)
+
+    def merge_wiki_cache(self, partial: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+        """并发安全按 key 合并写回官方百科缓存，避免后台批量补全与单曲抽屉互相覆盖。"""
+        if not partial:
+            return self.get_wiki_cache()
+        with self._wiki_io_lock:
+            current = self.get_wiki_cache()
+            current.update(partial)
+            self._write_json(self.wiki_file, current, private=False)
+            return current
 
     # ---------- 分类结果持久化 ----------
 
