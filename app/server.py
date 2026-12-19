@@ -55,6 +55,21 @@ _sync_state: Dict[str, Any] = {
     "error": None,
 }
 
+_wiki_lock = threading.Lock()
+_wiki_stop_event = threading.Event()
+_wiki_state: Dict[str, Any] = {
+    "running": False,
+    "started_at": None,
+    "finished_at": None,
+    "done": 0,
+    "total": 0,
+    "fetched": 0,
+    "failed": 0,
+    "reclassified": 0,
+    "stopped": False,
+    "error": None,
+}
+
 LANG_ORDER = list(kb.VALID_LANGUAGES)
 MOOD_ORDER = list(kb.VALID_MOODS)
 GENRE_ORDER = list(kb.VALID_GENRES)
@@ -310,16 +325,228 @@ def enrich_lyrics_for_songs(songs: List[Dict[str, Any]]) -> int:
     return fetched
 
 
+def _compute_wiki_progress(
+    songs: List[Dict[str, Any]], wiki_cache: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    cache = wiki_cache if wiki_cache is not None else store.get_wiki_cache()
+    total = len(songs)
+    cached = 0
+    hit = 0
+    for s in songs:
+        entry = cache.get(str(s["id"]))
+        if isinstance(entry, dict):
+            cached += 1
+            if not entry.get("empty"):
+                hit += 1
+    with _wiki_lock:
+        snap = dict(_wiki_state)
+    return {
+        "total_songs": total,
+        "cached_count": cached,
+        "hit_count": hit,
+        "missing_count": max(0, total - cached),
+        "running": bool(snap.get("running")),
+        "done": int(snap.get("done") or 0),
+        "task_total": int(snap.get("total") or 0),
+        "fetched": int(snap.get("fetched") or 0),
+        "failed": int(snap.get("failed") or 0),
+        "reclassified": int(snap.get("reclassified") or 0),
+        "stopped": bool(snap.get("stopped")),
+        "error": snap.get("error"),
+    }
+
+
+def enrich_wiki_for_songs(
+    songs: List[Dict[str, Any]],
+    *,
+    max_workers: int = 4,
+    checkpoint_every: int = 40,
+    stop_event: Optional[threading.Event] = None,
+    on_progress: Optional[Any] = None,
+    retry_empty: bool = False,
+) -> Dict[str, int]:
+    """并发分块拉取网易云官方音乐百科并增量持久化到 wiki_cache.json（支持随时安全暂停）。"""
+    wiki_cache = store.get_wiki_cache()
+    need: List[int] = []
+    seen: Set[int] = set()
+    for s in songs:
+        tid = int(s["id"])
+        if tid in seen:
+            continue
+        seen.add(tid)
+        prev = wiki_cache.get(str(tid))
+        if prev is None or (retry_empty and isinstance(prev, dict) and prev.get("empty")):
+            need.append(tid)
+
+    total = len(need)
+    if total == 0:
+        return {"total": 0, "done": 0, "fetched": 0, "failed": 0, "stopped": False}
+
+    thread_local = threading.local()
+    created_sessions: List[Any] = []
+    sess_lock = threading.Lock()
+
+    def _get_thread_session():
+        sess = getattr(thread_local, "session", None)
+        if sess is None:
+            sess = provider.create_worker_session(copy_cookies=False)
+            thread_local.session = sess
+            with sess_lock:
+                created_sessions.append(sess)
+        return sess
+
+    def _fetch(tid: int) -> Tuple[str, Optional[Dict[str, Any]]]:
+        if stop_event and stop_event.is_set():
+            return str(tid), None
+        sess = _get_thread_session()
+        for attempt in range(2):
+            if stop_event and stop_event.is_set():
+                return str(tid), None
+            try:
+                info = provider.fetch_song_wiki(tid, session=sess)
+                time.sleep(random.uniform(0.06, 0.14))
+                return str(tid), info
+            except Exception:
+                if attempt == 0:
+                    time.sleep(0.4)
+        return str(tid), None
+
+    done = 0
+    fetched = 0
+    failed = 0
+    dirty = 0
+    chunk_size = max(max_workers * 4, 12)
+    try:
+        with ThreadPoolExecutor(max_workers=max_workers) as ex:
+            for start in range(0, total, chunk_size):
+                if stop_event and stop_event.is_set():
+                    break
+                chunk = need[start : start + chunk_size]
+                futures = [ex.submit(_fetch, tid) for tid in chunk]
+                for fut in as_completed(futures):
+                    sid, info = fut.result()
+                    if stop_event and stop_event.is_set() and info is None:
+                        continue
+                    done += 1
+                    if info is not None:
+                        wiki_cache[sid] = info
+                        fetched += 1
+                        dirty += 1
+                    else:
+                        failed += 1
+                    if dirty >= checkpoint_every:
+                        store.save_wiki_cache(wiki_cache)
+                        dirty = 0
+                    if on_progress:
+                        on_progress(done, total, fetched, failed)
+    finally:
+        if dirty > 0:
+            store.save_wiki_cache(wiki_cache)
+        for sess in created_sessions:
+            try:
+                sess.close()
+            except Exception:
+                pass
+
+    return {
+        "total": total,
+        "done": done,
+        "fetched": fetched,
+        "failed": failed,
+        "stopped": bool(stop_event and stop_event.is_set()),
+    }
+
+
+def _reclassify_rule_songs_with_wiki(songs: List[Dict[str, Any]]) -> int:
+    """用已缓存的官方百科升级未锁定且未经 AI/人工暂存修改的曲目（绝不覆盖锁定项、AI精分项或仅解锁暂存项）。"""
+    cfg = store.get_buckets_config()
+    existing = store.get_classifications()
+    wiki_cache = store.get_wiki_cache()
+    lyrics_cache = store.get_lyrics_cache()
+
+    target_ids: Set[str] = set()
+    for s in songs:
+        sid = str(s["id"])
+        w = wiki_cache.get(sid)
+        if not isinstance(w, dict) or w.get("empty"):
+            continue
+        prev = existing.get(sid) or {}
+        if prev.get("locked"):
+            continue
+        src = prev.get("source") or ""
+        if _is_ai_refined_source(src) or src in ("unlocked", "manual_draft"):
+            continue
+        target_ids.add(sid)
+
+    if not target_ids:
+        return 0
+
+    clf = PlaylistClassifier(cfg, store.get_llm_config())
+    cls_map = clf.classify_all(
+        songs,
+        existing,
+        lyrics_cache,
+        use_llm=False,
+        only_unclassified=False,
+        target_ids=target_ids,
+        wiki_cache=wiki_cache,
+    )
+    store.save_classifications(cls_map)
+    return len(target_ids)
+
+
+def _run_wiki_enrich_worker(reclassify_unlocked: bool = True, retry_empty: bool = False) -> None:
+    try:
+        ws = store.get_workspace()
+        songs = (ws or {}).get("songs") or []
+
+        def _on_prog(done: int, total: int, fetched: int, failed: int) -> None:
+            with _wiki_lock:
+                _wiki_state["done"] = done
+                _wiki_state["total"] = total
+                _wiki_state["fetched"] = fetched
+                _wiki_state["failed"] = failed
+
+        res = enrich_wiki_for_songs(
+            songs,
+            stop_event=_wiki_stop_event,
+            on_progress=_on_prog,
+            retry_empty=retry_empty,
+        )
+        reclassified = 0
+        if reclassify_unlocked and songs:
+            reclassified = _reclassify_rule_songs_with_wiki(songs)
+
+        with _wiki_lock:
+            _wiki_state["done"] = res["done"]
+            _wiki_state["total"] = res["total"]
+            _wiki_state["fetched"] = res["fetched"]
+            _wiki_state["failed"] = res["failed"]
+            _wiki_state["reclassified"] = reclassified
+            _wiki_state["stopped"] = res["stopped"]
+    except Exception as exc:
+        with _wiki_lock:
+            _wiki_state["error"] = str(exc)
+    finally:
+        with _wiki_lock:
+            _wiki_state["running"] = False
+            _wiki_state["finished_at"] = int(time.time())
+
+
 def _build_enriched_songs() -> List[Dict[str, Any]]:
     ws = store.get_workspace()
     songs = (ws or {}).get("songs") or []
     cls_map = store.get_classifications()
+    wiki_cache = store.get_wiki_cache()
     total_len = len(songs)
     dust_threshold = int(total_len * 0.7)
 
     out = []
     for idx, s in enumerate(songs):
-        entry = cls_map.get(str(s["id"])) or {}
+        sid = str(s["id"])
+        entry = cls_map.get(sid) or {}
+        raw_wiki = wiki_cache.get(sid)
+        wiki = raw_wiki if isinstance(raw_wiki, dict) and not raw_wiki.get("empty") else None
         is_dusty = total_len >= 20 and idx >= dust_threshold
         tags = list(entry.get("tags") or [])
         if is_dusty and "沉底老歌" not in tags:
@@ -347,9 +574,11 @@ def _build_enriched_songs() -> List[Dict[str, Any]]:
         norm_genre = kb.GENRE_ALIASES.get(raw_genre, raw_genre)
 
         conf = entry.get("confidence")
-        if not conf:
-            src = entry.get("source") or ""
-            if entry.get("locked") or src.startswith("llm:") or src == "agent":
+        src = entry.get("source") or ""
+        if src in ("unlocked", "manual_draft"):
+            conf = "low"
+        elif not conf:
+            if entry.get("locked") or src.startswith("llm:") or src in ("agent", "wiki", "wiki+lyric"):
                 conf = "high"
             elif norm_genre == "流行" and norm_mood == "温暖抒情" and src != "rule+lyric":
                 conf = "low"
@@ -383,6 +612,11 @@ def _build_enriched_songs() -> List[Dict[str, Any]]:
                 "source": entry.get("source") or "",
                 "locked": bool(entry.get("locked")),
                 "reason": entry.get("reason") or "",
+                "has_wiki": bool(wiki),
+                "bpm": wiki.get("bpm") if wiki else None,
+                "wiki_genres": (wiki.get("genres") or [])[:3] if wiki else [],
+                "wiki_tags": (wiki.get("tags") or [])[:5] if wiki else [],
+                "wiki_ost": (wiki.get("ost") or [])[:2] if wiki else [],
             }
         )
     return out
@@ -735,6 +969,15 @@ def _import_and_merge_playlists(
     store.save_workspace(workspace)
 
     lyrics_fetched = enrich_lyrics_for_songs(merged_songs)
+    # 小型歌单（缺失百科 <= 50 首）导入时顺手秒级补全官方百科；大型歌单不阻塞导入，由前端异步一键补全
+    wiki_cache_now = store.get_wiki_cache()
+    missing_wiki = sum(1 for s in merged_songs if str(s["id"]) not in wiki_cache_now)
+    wiki_fetched = 0
+    if 0 < missing_wiki <= 50:
+        wiki_res = enrich_wiki_for_songs(merged_songs)
+        wiki_fetched = wiki_res.get("fetched", 0)
+        wiki_cache_now = store.get_wiki_cache()
+
     clf = PlaylistClassifier(cfg, store.get_llm_config())
     cls_map = clf.classify_all(
         merged_songs,
@@ -742,6 +985,7 @@ def _import_and_merge_playlists(
         store.get_lyrics_cache(),
         use_llm=use_llm,
         only_unclassified=True,
+        wiki_cache=wiki_cache_now,
     )
     store.save_classifications(cls_map)
 
@@ -756,6 +1000,7 @@ def _import_and_merge_playlists(
         "dedup_removed_count": dedup_removed,
         "new_songs": new_count,
         "lyrics_fetched": lyrics_fetched,
+        "wiki_fetched": wiki_fetched,
     }
 
 
@@ -994,33 +1239,88 @@ def compute_analytics_report(all_items: Optional[List[Dict[str, Any]]] = None) -
     }
 
 
+def _is_ai_refined_source(source: str) -> bool:
+    s = str(source or "")
+    return s == "agent" or s.startswith("llm:")
+
+
+def _compute_agent_progress(all_items: List[Dict[str, Any]]) -> Dict[str, int]:
+    total_unlocked = 0
+    ai_refined = 0
+    low_conf = 0
+    unlocked_review = 0
+    for it in all_items:
+        if it["locked"]:
+            continue
+        total_unlocked += 1
+        src = it.get("source") or ""
+        if _is_ai_refined_source(src):
+            ai_refined += 1
+        if it["confidence"] == "low":
+            low_conf += 1
+        if src in ("unlocked", "manual_draft"):
+            unlocked_review += 1
+    return {
+        "total_unlocked": total_unlocked,
+        "ai_refined_count": ai_refined,
+        "unrefined_count": max(0, total_unlocked - ai_refined),
+        "low_confidence_count": low_conf,
+        "unlocked_review_count": unlocked_review,
+    }
+
+
 def export_songs_for_agent(
     *,
-    scope: str = "low_confidence",
+    scope: str = "unrefined",
     limit: int = 80,
+    offset: int = 0,
     with_lyrics: bool = True,
+    include_locked: bool = False,
 ) -> Dict[str, Any]:
-    """导出待精分曲目与当前分类方案契约，供本机 Agent 免 API Key 协同精分。"""
+    """导出待精分曲目与当前分类方案契约，供本机 Agent 或网页版大模型免 API Key 协同精分。"""
     cfg = store.get_buckets_config()
     ws = store.get_workspace() or {}
     items = _build_enriched_songs()
     lyrics_cache = store.get_lyrics_cache()
+    progress = _compute_agent_progress(items)
+
+    id_filter: Optional[Set[int]] = None
+    if scope.startswith("ids:"):
+        raw_ids = scope.split(":", 1)[1]
+        id_filter = {int(x.strip()) for x in raw_ids.split(",") if x.strip().isdigit()}
 
     selected = []
     for it in items:
-        if it["locked"]:
-            continue
-        if scope == "low_confidence" and it["confidence"] != "low":
-            continue
-        elif scope == "unclassified" and it["bucket_id"] != "unclassified":
-            continue
-        elif scope.startswith("bucket:"):
-            target_bid = scope.split(":", 1)[1]
-            if it["bucket_id"] != target_bid:
+        if id_filter is not None:
+            if it["id"] not in id_filter:
                 continue
+            if it["locked"] and not include_locked:
+                continue
+        else:
+            if it["locked"] and not include_locked:
+                continue
+            if scope == "unrefined":
+                if _is_ai_refined_source(it.get("source") or ""):
+                    continue
+            elif scope == "low_confidence":
+                if it["confidence"] != "low":
+                    continue
+            elif scope == "unlocked_review":
+                if (it.get("source") or "") not in ("unlocked", "manual_draft"):
+                    continue
+            elif scope == "unclassified":
+                if it["bucket_id"] != "unclassified":
+                    continue
+            elif scope.startswith("bucket:"):
+                target_bid = scope.split(":", 1)[1]
+                if it["bucket_id"] != target_bid:
+                    continue
+            # scope == "all_unlocked" 保留全部未锁定曲目
         selected.append(it)
 
-    batch = selected[: max(1, min(limit, 300))]
+    safe_limit = max(1, min(limit, 300))
+    safe_offset = max(0, offset)
+    batch = selected[safe_offset : safe_offset + safe_limit]
     compact_songs = []
     for it in batch:
         rec: Dict[str, Any] = {
@@ -1035,8 +1335,21 @@ def export_songs_for_agent(
                 "mood": it["mood"],
                 "genre": it["genre"],
                 "confidence": it["confidence"],
+                "source": it.get("source") or "",
             },
         }
+        if it.get("has_wiki"):
+            wiki_brief: Dict[str, Any] = {}
+            if it.get("wiki_genres"):
+                wiki_brief["genres"] = it["wiki_genres"]
+            if it.get("wiki_tags"):
+                wiki_brief["tags"] = it["wiki_tags"]
+            if it.get("bpm"):
+                wiki_brief["bpm"] = it["bpm"]
+            if it.get("wiki_ost"):
+                wiki_brief["ost"] = it["wiki_ost"]
+            if wiki_brief:
+                rec["wiki"] = wiki_brief
         if with_lyrics:
             raw_lrc = lyrics_cache.get(str(it["id"]), "")
             if raw_lrc == "__NOLYRIC__":
@@ -1047,12 +1360,18 @@ def export_songs_for_agent(
         compact_songs.append(rec)
 
     src_pls = ws.get("source_playlists") or []
+    next_offset = safe_offset + len(compact_songs)
     return {
         "playlist_id": src_pls[0]["id"] if src_pls else cfg.get("source_playlist_id"),
         "playlist_name": ws.get("name") or "",
         "scope": scope,
+        "offset": safe_offset,
+        "limit": safe_limit,
         "total_candidates": len(selected),
         "exported_count": len(compact_songs),
+        "has_more": next_offset < len(selected),
+        "next_offset": next_offset,
+        "progress": progress,
         "buckets": [
             {"id": b["id"], "name": b["name"], "description": b.get("description") or ""}
             for b in (cfg.get("buckets") or [])
@@ -1074,8 +1393,16 @@ def apply_agent_classifications(
     ws = store.get_workspace() or {}
     clf = PlaylistClassifier(cfg, store.get_llm_config())
     valid_bucket_ids = {b["id"] for b in (cfg.get("buckets") or [])}
+    bucket_name_to_id: Dict[str, str] = {}
+    for b in cfg.get("buckets") or []:
+        bid_val = b["id"]
+        if b.get("name"):
+            bucket_name_to_id[str(b["name"]).strip()] = bid_val
+        if b.get("short_name"):
+            bucket_name_to_id[str(b["short_name"]).strip()] = bid_val
     songs_by_id = {str(s["id"]): s for s in (ws.get("songs") or [])}
     existing = store.get_classifications()
+    wiki_cache = store.get_wiki_cache()
     now = int(time.time())
 
     applied = 0
@@ -1089,10 +1416,6 @@ def apply_agent_classifications(
         prev = dict(existing.get(sid) or {})
         if prev.get("locked") and not force_locked:
             skipped_locked += 1
-            continue
-        bid = item.get("bucket_id") or prev.get("bucket_id")
-        if bid not in valid_bucket_ids:
-            invalid += 1
             continue
         lang = PlaylistClassifier._sanitize_enum(
             item.get("language") or prev.get("language"),
@@ -1115,9 +1438,22 @@ def apply_agent_classifications(
         song_obj = songs_by_id.get(sid)
         if song_obj:
             prof = clf._lookup_artist_profile(song_obj.get("artists") or [])
-            tags = clf._detect_tags(song_obj, genre, mood, prof)
+            tags = clf._detect_tags(song_obj, genre, mood, prof, wiki=wiki_cache.get(sid))
         else:
             tags = prev.get("tags") or []
+
+        raw_bid = str(item.get("bucket_id") or "").strip()
+        if raw_bid in valid_bucket_ids:
+            bid = raw_bid
+        elif raw_bid in bucket_name_to_id:
+            bid = bucket_name_to_id[raw_bid]
+        elif song_obj:
+            bid, _ = clf._map_to_bucket(song_obj, lang, genre, mood, tags)
+        else:
+            bid = prev.get("bucket_id")
+        if bid not in valid_bucket_ids:
+            invalid += 1
+            continue
         existing[sid] = {
             "bucket_id": bid,
             "language": lang,
@@ -1150,6 +1486,7 @@ class SongPatchBody(BaseModel):
     language: Optional[str] = None
     mood: Optional[str] = None
     genre: Optional[str] = None
+    lock: bool = True
 
 
 class BatchSongsBody(BaseModel):
@@ -1172,7 +1509,7 @@ class BatchByArtistBody(BaseModel):
 class UnlockSongsBody(BaseModel):
     song_ids: Optional[List[int]] = None
     unlock_all: bool = False
-    reclassify: bool = True
+    reclassify: bool = False
 
 
 class ReclassifyBody(BaseModel):
@@ -1312,6 +1649,11 @@ class SmartPlaylistSyncBody(BaseModel):
     ids: Optional[List[str]] = None
 
 
+class WikiEnrichBody(BaseModel):
+    reclassify_unlocked: bool = True
+    retry_empty: bool = False
+
+
 class AgentApplyBody(BaseModel):
     items: List[Dict[str, Any]]
     force_locked: bool = False
@@ -1414,7 +1756,7 @@ def _ensure_classifications_upgraded() -> Tuple[Dict[str, Any], Optional[Dict[st
         if needs_upgrade:
             clf = PlaylistClassifier(cfg, store.get_llm_config())
             cls_map = clf.remap_existing_to_current_buckets(
-                songs, cls_map, store.get_lyrics_cache()
+                songs, cls_map, store.get_lyrics_cache(), wiki_cache=store.get_wiki_cache()
             )
             store.save_classifications(cls_map)
 
@@ -1428,7 +1770,8 @@ def api_overview():
     songs = (ws or {}).get("songs") or []
     cnt = Counter(it["bucket_id"] for it in all_items)
     manual_count = sum(1 for it in all_items if it["locked"])
-    low_conf_count = sum(1 for it in all_items if it["confidence"] == "low" and not it["locked"])
+    agent_progress = _compute_agent_progress(all_items)
+    low_conf_count = agent_progress["low_confidence_count"]
     unavailable_count = sum(1 for it in all_items if it["playable"] == "unavailable")
     vip_count = sum(1 for it in all_items if it["playable"] == "vip")
     dusty_count = sum(1 for it in all_items if it["is_dusty"])
@@ -1473,6 +1816,8 @@ def api_overview():
         },
         "manual_locked_count": manual_count,
         "low_confidence_count": low_conf_count,
+        "agent_progress": agent_progress,
+        "wiki_progress": _compute_wiki_progress(songs),
         "smart_playlists_count": len(smart_list),
         "archaeology_drawn_count": len(arch_hist.get("drawn") or {}),
         "local_playlists": store.list_local_playlists(),
@@ -1526,7 +1871,10 @@ def api_apply_template(body: ApplyTemplateBody):
     if ws and ws.get("songs"):
         clf = PlaylistClassifier(cfg, store.get_llm_config())
         new_map = clf.remap_existing_to_current_buckets(
-            ws["songs"], store.get_classifications(), store.get_lyrics_cache()
+            ws["songs"],
+            store.get_classifications(),
+            store.get_lyrics_cache(),
+            wiki_cache=store.get_wiki_cache(),
         )
         store.save_classifications(new_map)
         remapped_count = len(ws["songs"])
@@ -1685,6 +2033,7 @@ def api_unlock_songs(body: UnlockSongsBody):
                 use_llm=False,
                 only_unclassified=False,
                 target_ids=target_set,
+                wiki_cache=store.get_wiki_cache(),
             )
             store.save_classifications(cls_map)
     return {"ok": True, "unlocked": unlocked}
@@ -1716,6 +2065,28 @@ def api_song_lyric(song_id: int):
             if txt:
                 lines.append(txt)
 
+    # 顺手加载/缓存该曲目的网易云官方音乐百科（曲风/推荐标签/BPM/影视关联）
+    wiki_cache = store.get_wiki_cache()
+    wiki_entry = wiki_cache.get(sid)
+    if wiki_entry is None:
+        try:
+            wiki_entry = provider.fetch_song_wiki(song_id)
+            wiki_cache[sid] = wiki_entry
+            store.save_wiki_cache(wiki_cache)
+        except Exception:
+            wiki_entry = None
+    wiki_out = (
+        {
+            "genres": wiki_entry.get("genres") or [],
+            "tags": wiki_entry.get("tags") or [],
+            "language": wiki_entry.get("language") or "",
+            "bpm": wiki_entry.get("bpm"),
+            "ost": wiki_entry.get("ost") or [],
+        }
+        if isinstance(wiki_entry, dict) and not wiki_entry.get("empty")
+        else None
+    )
+
     return {
         "song_id": song_id,
         "name": (song or {}).get("name") or f"歌曲 {song_id}",
@@ -1724,6 +2095,7 @@ def api_song_lyric(song_id: int):
         "is_instrumental": is_instrumental,
         "lines": lines,
         "fetched_now": fetched_now,
+        "wiki": wiki_out,
         "web_url": f"https://music.163.com/#/song?id={song_id}",
         "app_url": f"orpheus://song/{song_id}",
         "outchain_url": f"https://music.163.com/outchain/player?type=2&id={song_id}&auto=0&height=66",
@@ -1767,6 +2139,7 @@ def api_rerun_classify(body: ReclassifyBody):
         use_llm=body.use_llm,
         only_unclassified=False,
         target_ids=target_ids,
+        wiki_cache=store.get_wiki_cache(),
     )
     store.save_classifications(cls_map)
     return {"ok": True, "processed": len(target_ids), "use_llm": body.use_llm}
@@ -1792,6 +2165,7 @@ def api_update_song_meta(song_id: int, body: SongPatchBody):
         language=body.language,
         mood=body.mood,
         genre=body.genre,
+        lock=body.lock,
         reason="手动微调",
     )
     return {"ok": True, "song_id": song_id, "classification": entry}
@@ -2017,7 +2391,10 @@ def api_update_buckets(body: BucketsUpdateBody):
         if ws and ws.get("songs"):
             clf = PlaylistClassifier(cfg, store.get_llm_config())
             new_map = clf.remap_existing_to_current_buckets(
-                ws["songs"], store.get_classifications(), store.get_lyrics_cache()
+                ws["songs"],
+                store.get_classifications(),
+                store.get_lyrics_cache(),
+                wiki_cache=store.get_wiki_cache(),
             )
             store.save_classifications(new_map)
 
@@ -2825,15 +3202,117 @@ def api_sync_smart_playlists(body: SmartPlaylistSyncBody):
     return {"ok": True, "count": len(targets)}
 
 
+# ---------- 网易云官方音乐百科异步补全 ----------
+
+
+@app.post("/api/wiki/enrich")
+def api_wiki_enrich(body: WikiEnrichBody):
+    ws = store.get_workspace()
+    songs = (ws or {}).get("songs") or []
+    if not songs:
+        raise HTTPException(status_code=400, detail="尚未导入歌单")
+
+    wiki_cache = store.get_wiki_cache()
+    missing = sum(
+        1
+        for s in songs
+        if str(s["id"]) not in wiki_cache
+        or (body.retry_empty and isinstance(wiki_cache.get(str(s["id"])), dict) and wiki_cache[str(s["id"])].get("empty"))
+    )
+
+    already_cached_reclassified: Optional[int] = None
+    with _wiki_lock:
+        if _wiki_state["running"]:
+            raise HTTPException(status_code=409, detail="官方音乐百科补全任务正在后台运行中")
+        if missing == 0:
+            already_cached_reclassified = (
+                _reclassify_rule_songs_with_wiki(songs) if body.reclassify_unlocked else 0
+            )
+            _wiki_state.update(
+                {
+                    "running": False,
+                    "done": 0,
+                    "total": 0,
+                    "fetched": 0,
+                    "failed": 0,
+                    "reclassified": already_cached_reclassified,
+                    "stopped": False,
+                    "error": None,
+                    "finished_at": int(time.time()),
+                }
+            )
+        else:
+            _wiki_stop_event.clear()
+            _wiki_state.update(
+                {
+                    "running": True,
+                    "started_at": int(time.time()),
+                    "finished_at": None,
+                    "done": 0,
+                    "total": missing,
+                    "fetched": 0,
+                    "failed": 0,
+                    "reclassified": 0,
+                    "stopped": False,
+                    "error": None,
+                }
+            )
+
+    if already_cached_reclassified is not None:
+        return {
+            "ok": True,
+            "started": False,
+            "already_cached": True,
+            "reclassified": already_cached_reclassified,
+            "wiki_progress": _compute_wiki_progress(songs, wiki_cache),
+        }
+
+    threading.Thread(
+        target=_run_wiki_enrich_worker,
+        args=(body.reclassify_unlocked, body.retry_empty),
+        daemon=True,
+    ).start()
+    return {
+        "ok": True,
+        "started": True,
+        "already_cached": False,
+        "total": missing,
+        "wiki_progress": _compute_wiki_progress(songs, wiki_cache),
+    }
+
+
+@app.get("/api/wiki/status")
+def api_wiki_status():
+    ws = store.get_workspace()
+    songs = (ws or {}).get("songs") or []
+    return _compute_wiki_progress(songs)
+
+
+@app.post("/api/wiki/stop")
+def api_wiki_stop():
+    _wiki_stop_event.set()
+    with _wiki_lock:
+        running = bool(_wiki_state["running"])
+    return {"ok": True, "stopping": running}
+
+
 # ---------- Agent 免 Key 协同精分 ----------
 
 @app.get("/api/agent/export")
 def api_agent_export(
-    scope: str = Query(default="low_confidence"),
+    scope: str = Query(default="unrefined"),
     limit: int = Query(default=80, ge=1, le=300),
+    offset: int = Query(default=0, ge=0),
     with_lyrics: bool = Query(default=True),
+    include_locked: bool = Query(default=False),
 ):
-    return export_songs_for_agent(scope=scope, limit=limit, with_lyrics=with_lyrics)
+    return export_songs_for_agent(
+        scope=scope,
+        limit=limit,
+        offset=offset,
+        with_lyrics=with_lyrics,
+        include_locked=include_locked,
+    )
 
 
 @app.post("/api/agent/apply")

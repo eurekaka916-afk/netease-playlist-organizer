@@ -349,6 +349,7 @@ class NeteaseProvider(MusicProvider):
                         "pop": s.get("pop"),
                         "alia": s.get("alia") or [],
                         "tns": s.get("tns") or [],
+                        "originCoverType": s.get("originCoverType", 0),
                         "fee": fee_val,
                         "playable": playable,
                     }
@@ -404,6 +405,76 @@ class NeteaseProvider(MusicProvider):
             if i + batch_size < len(track_ids):
                 time.sleep(0.25)
         return result
+
+    def fetch_song_wiki(
+        self, song_id: int, session: Optional[requests.Session] = None
+    ) -> Dict[str, Any]:
+        """拉取网易云官方音乐百科（曲风/推荐标签/语种/BPM/影视关联），免登录可用。"""
+        client = session or self.create_worker_session(copy_cookies=False)
+        own_session = session is None
+        try:
+            resp = client.post(
+                "https://music.163.com/weapi/song/play/about/block/page",
+                data=weapi_encrypt({"songId": int(song_id), "csrf_token": ""}),
+                timeout=12,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            if data.get("code") != 200:
+                raise RuntimeError(f"音乐百科接口返回 code={data.get('code')}")
+
+            genres: List[str] = []
+            tags: List[str] = []
+            language = ""
+            bpm: Optional[int] = None
+            ost: List[str] = []
+
+            for block in ((data.get("data") or {}).get("blocks") or []):
+                if block.get("code") != "SONG_PLAY_ABOUT_SONG_BASIC":
+                    continue
+                for creative in (block.get("creatives") or []):
+                    ui = creative.get("uiElement") or {}
+                    title = ((ui.get("mainTitle") or {}).get("title") or "").strip()
+                    ctype = (creative.get("creativeType") or "").strip()
+                    res_titles = [
+                        ((r.get("uiElement") or {}).get("mainTitle") or {}).get("title", "").strip()
+                        for r in (creative.get("resources") or [])
+                    ]
+                    res_titles = [x for x in res_titles if x]
+                    text_links = [
+                        (tl.get("text") or "").strip()
+                        for tl in (ui.get("textLinks") or [])
+                        if (tl.get("text") or "").strip()
+                    ]
+                    if title == "曲风":
+                        genres = res_titles
+                    elif title == "推荐标签":
+                        tags = res_titles
+                    elif ctype == "language" or title == "语种":
+                        language = (text_links or res_titles or [""])[0]
+                    elif ctype == "bpm" or title == "BPM":
+                        raw_bpm = (text_links or res_titles or [""])[0]
+                        if raw_bpm.isdigit():
+                            bpm = int(raw_bpm)
+                    elif title == "影视节目":
+                        ost = res_titles
+
+            is_empty = not (genres or tags or language or bpm or ost)
+            return {
+                "genres": genres,
+                "tags": tags,
+                "language": language,
+                "bpm": bpm,
+                "ost": ost,
+                "empty": is_empty,
+                "fetched_at": int(time.time()),
+            }
+        finally:
+            if own_session:
+                try:
+                    client.close()
+                except Exception:
+                    pass
 
     def fetch_song_lyric(
         self, song_id: int, session: Optional[requests.Session] = None

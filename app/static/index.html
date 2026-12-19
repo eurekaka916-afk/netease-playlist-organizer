@@ -90,6 +90,7 @@
             <div class="rail-block">
               <div class="rail-cta-stack">
                 <button class="btn btn-brand" onclick="openSyncModal()">同步分类歌单到网易云</button>
+                <button class="btn btn-sm" onclick="openSettingsModal('ai')">官方百科校准<span id="wikiRailPill" class="nav-badge" style="display:none;margin-left:4px;">0%</span></button>
                 <button class="btn btn-sm" onclick="openSettingsModal('ai')">AI / Agent 精分<span id="lowConfPill" class="nav-badge" style="display:none;margin-left:4px;">0</span></button>
               </div>
             </div>
@@ -162,8 +163,13 @@
               <div class="batch-controls">
                 <select class="compact-select" id="batchBucketSel"></select>
                 <select class="compact-select" id="batchMoodSel"></select>
-                <button class="btn btn-xs btn-brand" onclick="applyBatchEdit()">批量修改并锁定</button>
-                <button class="btn btn-xs" onclick="unlockSelectedSongs()">取消锁定</button>
+                <label style="display:inline-flex;align-items:center;gap:4px;font-size:12.5px;cursor:pointer;">
+                  <input type="checkbox" id="batchLockCb" checked /> 修改后锁定
+                </label>
+                <button class="btn btn-xs btn-brand" onclick="applyBatchEdit()">批量修改</button>
+                <button class="btn btn-xs" onclick="unlockSelectedSongs(false)" title="保留当前分类，同时移入待 AI 精分队列">仅解锁留给 AI</button>
+                <button class="btn btn-xs" onclick="copySelectedForAgent()">免 Key 导出已选</button>
+                <button class="btn btn-xs btn-ghost" onclick="unlockSelectedSongs(true)" title="解锁并按内置规则重新分类">重置为规则</button>
                 <button class="btn btn-xs btn-ghost" onclick="clearSongSelection()">取消勾选</button>
               </div>
             </div>
@@ -181,13 +187,13 @@
                 <table class="song-table">
                   <thead>
                     <tr>
-                      <th style="width:36px;"><input type="checkbox" id="selectPageCb" onchange="toggleSelectPage(this.checked)" aria-label="全选本页" /></th>
-                      <th style="width:46px;">#</th>
+                      <th style="width:32px;"><input type="checkbox" id="selectPageCb" onchange="toggleSelectPage(this.checked)" aria-label="全选本页" /></th>
+                      <th style="width:40px;">#</th>
                       <th>歌曲（点歌名看歌词 / 听歌）</th>
-                      <th style="width:136px;">歌手</th>
-                      <th style="width:50px;">年份</th>
-                      <th style="width:254px;">多维标签</th>
-                      <th style="width:134px;">分类归属</th>
+                      <th style="width:128px;">歌手</th>
+                      <th style="width:46px;">年份</th>
+                      <th style="width:205px;">多维标签</th>
+                      <th style="width:126px;">分类归属</th>
                     </tr>
                   </thead>
                   <tbody id="songsTbody">
@@ -338,14 +344,14 @@
 
           <div class="list-panel">
             <div class="section-card-head">
-              <h3>歌单源与本地缓存</h3>
+              <h3>已导入歌单记录</h3>
               <div style="display:flex;gap:8px;flex-wrap:wrap;">
                 <button class="btn btn-xs" onclick="openMergeModal('account')">勾选合并歌单</button>
                 <button class="btn btn-xs btn-soft" id="loadAllOwnedBtn" onclick="loadAllOwnedPlaylists()">一键整理全部自建歌单</button>
               </div>
             </div>
             <div id="localPlaylistsBody">
-              <div class="empty-state">加载本地歌单缓存...</div>
+              <div class="empty-state">加载已导入的歌单...</div>
             </div>
           </div>
         </div>
@@ -370,6 +376,7 @@
         <button class="btn btn-xs" id="drawerEditBtn">修改标签</button>
         <button class="btn btn-xs" id="drawerFixArtistBtn">整批改该歌手</button>
       </div>
+      <div id="drawerWikiStrip" class="drawer-wiki-strip" style="display:none;"></div>
       <div id="drawerPlayerSlot" style="display:none;padding:10px 22px 0;"></div>
       <div class="lyric-scroll" id="drawerLyricBody">正在加载歌词...</div>
     </div>
@@ -473,12 +480,18 @@
         <div class="field"><label>情绪</label><select id="editMood"></select></div>
         <div class="field"><label>曲风</label><select id="editGenre"></select></div>
         <div class="field"><label>所属分类歌单</label><select id="editBucket"></select></div>
+        <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--ink-secondary);cursor:pointer;">
+          <input type="checkbox" id="editLockCb" checked /> 保存后锁定（取消勾选则保留本次修改，并留给 AI / Agent 复核）
+        </label>
       </div>
-      <div class="modal-foot" style="justify-content:space-between;">
-        <button class="btn btn-sm" id="editApplyArtistBtn" onclick="applyEditToWholeArtist()">应用到该歌手全部歌曲</button>
+      <div class="modal-foot" style="justify-content:space-between;flex-wrap:wrap;">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="btn btn-sm" id="editApplyArtistBtn" onclick="applyEditToWholeArtist()">应用到该歌手全部歌曲</button>
+          <button class="btn btn-sm btn-ghost" id="editUnlockOnlyBtn" style="display:none;" onclick="unlockEditingSongOnly()">仅解锁留给 AI</button>
+        </div>
         <div style="display:flex;gap:8px;">
           <button class="btn btn-sm" onclick="closeModal('editSongModal')">取消</button>
-          <button class="btn btn-sm btn-brand" onclick="saveSongEdit()">保存并锁定</button>
+          <button class="btn btn-sm btn-brand" id="editSaveBtn" onclick="saveSongEdit()">保存</button>
         </div>
       </div>
     </div>
@@ -496,7 +509,7 @@
         <div class="field">
           <label>同步方式</label>
           <select id="customSyncMode" onchange="onCustomModeChange()">
-            <option value="replace">覆写刷新「随心听」（只占 1 个歌单位置）</option>
+            <option value="replace">替换更新「随心听」（只占 1 个歌单位置）</option>
             <option value="append">按组合名称新建或追加独立歌单</option>
           </select>
         </div>
@@ -618,7 +631,7 @@
 
         <div id="setTabBuckets">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap;">
-            <span style="font-size:13px;color:var(--ink-secondary);">可自由增删分类数量，并按语种、情绪、曲风或关键词自定义分桶规则</span>
+            <span style="font-size:13px;color:var(--ink-secondary);">可自由增删分类歌单，按语种、情绪、曲风或关键词设定归类条件；不符合其他分类的歌会自动放入勾选「默认归类」的歌单</span>
             <button class="btn btn-xs btn-soft" onclick="addCustomBucketRow()">+ 新增分类</button>
           </div>
           <div id="bucketEditorList"></div>
@@ -628,20 +641,103 @@
         </div>
 
         <div id="setTabAi" style="display:none;">
+          <div class="wiki-enrich-panel" id="wikiEnrichPanel">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px;">
+              <strong style="font-size:14px;">网易云官方音乐百科校准（免登录 · 免 API Key · 一次拉取永久保存）</strong>
+              <span class="nav-badge tnum" id="wikiCoverageBadge">已补全 0 / 0 首</span>
+            </div>
+            <div style="font-size:12.5px;color:var(--ink-secondary);margin-bottom:8px;" id="wikiEnrichSummary">
+              拉取网易云官方曲风、情绪标签、BPM 与影视动漫关联，直接大幅提升单曲分类准确度；不覆盖已锁定、已 AI 精分或解锁暂存曲目。
+            </div>
+            <div class="progress-track" style="margin:0 0 10px;height:6px;">
+              <div class="progress-fill" id="wikiProgressFill" style="width:0%;"></div>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button class="btn btn-xs btn-soft" id="wikiEnrichStartBtn" onclick="startWikiEnrich()">一键补全官方百科并优化分类</button>
+                <button class="btn btn-xs btn-ghost" id="wikiEnrichStopBtn" style="display:none;" onclick="stopWikiEnrich()">暂停</button>
+              </div>
+              <span style="font-size:12px;color:var(--ink-muted);" class="tnum" id="wikiLiveHint"></span>
+            </div>
+          </div>
+
           <div style="padding:14px 16px;border-radius:12px;background-color:var(--surface-subtle);border:1px solid var(--border);margin-bottom:16px;">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
-              <strong style="font-size:14px;">免 API Key · 用当前对话 Agent 协同精分</strong>
-              <span class="nav-badge" id="agentCandidateBadge">待精分 0 首</span>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px;">
+              <strong style="font-size:14px;">免 API Key · AI 协同精分</strong>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <button class="btn btn-xs btn-ghost" onclick="refreshAgentProgress()">刷新进度</button>
+                <span class="nav-badge tnum" id="agentCandidateBadge">未精分 0 首</span>
+              </div>
             </div>
-            <p style="margin:0 0 10px;font-size:12.5px;color:var(--ink-secondary);">不用单独填 API Key：导出低置信度曲目交给你的 AI 助手判断，再将返回的 JSON 粘贴回下方即可写入。</p>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
-              <button class="btn btn-xs btn-soft" onclick="copyAgentExportPack()">复制待精分曲目 JSON（60 首）</button>
-              <button class="btn btn-xs" onclick="rerunRuleClassify('low_confidence', false)">重跑规则分类</button>
+            <div style="font-size:12.5px;color:var(--ink-secondary);margin-bottom:8px;" id="agentProgressSummary">
+              无需配置独立 API Key：可让当前本地 AI 助手直接全自动跑完，或按批复制发给网页版 AI。
             </div>
-            <div class="field" style="margin-bottom:8px;">
-              <textarea id="agentApplyInput" rows="3" placeholder='粘贴 Agent 返回的 JSON：{"items":[{"id":123,"bucket_id":"...","language":"国语","mood":"温暖抒情","genre":"流行"}]}'></textarea>
+            <div class="progress-track" style="margin:0 0 12px;height:6px;">
+              <div class="progress-fill" id="agentProgressFill" style="width:0%;"></div>
             </div>
-            <button class="btn btn-xs btn-brand" onclick="applyAgentJsonFromUi()">校验并写入分类结果</button>
+
+            <div class="seg-tabs" style="width:100%;margin-bottom:12px;">
+              <button class="seg-btn active" style="flex:1;" id="agentModeLocalBtn" onclick="switchAgentMode('local')">本地 AI 助手全自动（Codex / Agent）</button>
+              <button class="seg-btn" style="flex:1;" id="agentModeWebBtn" onclick="switchAgentMode('web')">网页版 AI 分批粘贴（DeepSeek / 豆包）</button>
+            </div>
+
+            <div id="agentModeLocal">
+              <div style="font-size:12.5px;color:var(--ink-secondary);margin-bottom:10px;line-height:1.6;">
+                当前服务由本地 AI 助手启动时，无需配置 API Key，也不用逐批复制粘贴 JSON——直接把下方口令发给你的 AI 助手，它会直接分批完成精分并自动更新到页面。
+              </div>
+              <div class="agent-local-row">
+                <select id="agentLocalScopeSelect" onchange="onLocalAgentScopeChange()" aria-label="本地 AI 助手精分范围"></select>
+                <button class="btn btn-sm btn-brand" onclick="copyLocalAgentInstruction()">复制一键指令发给 AI 助手</button>
+              </div>
+              <div class="agent-cmd-preview" id="agentLocalCmdPreview"></div>
+              <div style="font-size:12px;color:var(--ink-muted);margin-top:8px;">
+                已在本对话内时，直接口头说“帮我把歌单自动精分完”即可触发；助手每处理完一批后，点右上角「刷新进度」即可查看最新进展。
+              </div>
+            </div>
+
+            <div id="agentModeWeb" style="display:none;">
+              <div style="font-size:12.5px;color:var(--ink-secondary);margin-bottom:10px;line-height:1.6;">
+                适合直接用 DeepSeek、豆包、Kimi 等网页聊天框：按批复制提示词发给网页 AI，再把完整回复粘贴回下方即可自动推进到下一批。
+              </div>
+              <div class="agent-export-grid">
+                <div class="field" style="margin-bottom:0;">
+                  <label>导出范围</label>
+                  <select id="agentScopeSelect" onchange="onAgentExportOptionChange()">
+                    <option value="unrefined">全部未精分的未锁定曲目（自动续批）</option>
+                    <option value="low_confidence">仅不太确定与已解锁待复核的歌</option>
+                    <option value="unlocked_review">仅手动解锁 / 暂存待 AI 复核曲目</option>
+                    <option value="all_unlocked">全部未锁定曲目（含已精分，按批翻页）</option>
+                  </select>
+                </div>
+                <div class="field" style="margin-bottom:0;">
+                  <label>每批首数</label>
+                  <select id="agentLimitSelect" onchange="onAgentExportOptionChange()">
+                    <option value="50">50 首 / 批</option>
+                    <option value="80" selected>80 首 / 批（推荐）</option>
+                    <option value="120">120 首 / 批</option>
+                    <option value="200">200 首 / 批</option>
+                  </select>
+                </div>
+                <div class="field" style="margin-bottom:0;" id="agentBatchField">
+                  <label>当前批次</label>
+                  <select id="agentBatchSelect"></select>
+                </div>
+              </div>
+
+              <div style="display:flex;gap:8px;flex-wrap:wrap;margin:10px 0;">
+                <button class="btn btn-xs btn-soft" onclick="copyAgentExportPack()">复制本批精分提示词</button>
+                <button class="btn btn-xs" onclick="rerunRuleClassify('low_confidence', false)">按内置规则重分</button>
+              </div>
+              <div class="field" style="margin-bottom:8px;">
+                <textarea id="agentApplyInput" rows="3" placeholder='直接粘贴 DeepSeek / 豆包 / Kimi 的回复（自动提取其中的 JSON）：{"items":[{"id":123,"bucket_id":"...","language":"国语","mood":"燃向动感","genre":"流行"}]}'></textarea>
+              </div>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+                <label style="display:inline-flex;align-items:center;gap:5px;font-size:12.5px;color:var(--ink-secondary);cursor:pointer;">
+                  <input type="checkbox" id="agentForceLockedCb" /> 允许覆盖已锁定曲目
+                </label>
+                <button class="btn btn-xs btn-brand" onclick="applyAgentJsonFromUi()">导入并应用分类结果</button>
+              </div>
+            </div>
           </div>
 
           <div style="padding:14px 16px;border-radius:12px;border:1px solid var(--border);">
@@ -653,8 +749,8 @@
             <div class="field"><label>模型名称</label><input type="text" id="llmModel" /></div>
             <div class="field"><label>API Key（留空保持已存密钥）</label><input type="password" id="llmApiKey" placeholder="sk-..." /></div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button class="btn btn-xs" onclick="rerunRuleClassify('low_confidence', true)">用外部模型精分低置信度曲目</button>
-              <button class="btn btn-xs" onclick="rerunRuleClassify('all_unlocked', true)">用外部模型重跑全部未锁定曲目</button>
+              <button class="btn btn-xs" onclick="rerunRuleClassify('low_confidence', true)">用外部模型精分不太确定的歌</button>
+              <button class="btn btn-xs" onclick="rerunRuleClassify('all_unlocked', true)">用外部模型重分全部未锁定歌曲</button>
             </div>
           </div>
         </div>

@@ -55,6 +55,7 @@ const state = {
   accountPlaylists: [],
   mergeTab: 'account',
   settingsTab: 'buckets',
+  agentMode: 'local',
   syncMode: 'copy',
   syncSort: 'recent',
   syncPrivacy: true,
@@ -67,6 +68,7 @@ const state = {
   smartList: [],
   qrTimer: null,
   syncTimer: null,
+  wikiTimer: null,
 };
 
 let searchTimer = null;
@@ -228,16 +230,21 @@ async function loadOverview() {
     recBanner.innerHTML = '';
   }
 
-  // 待精分角标
+  // 待精分进度与角标
+  const prog = data.agent_progress || {};
+  const unrefCnt = prog.unrefined_count ?? (data.low_confidence_count || 0);
   const lowPill = document.getElementById('lowConfPill');
-  const lowCnt = data.low_confidence_count || 0;
-  if (lowCnt > 0) {
-    lowPill.textContent = String(lowCnt);
+  if (unrefCnt > 0) {
+    lowPill.textContent = String(unrefCnt);
     lowPill.style.display = 'inline-block';
   } else {
     lowPill.style.display = 'none';
   }
-  document.getElementById('agentCandidateBadge').textContent = `待精分 ${lowCnt} 首`;
+  updateAgentRefinePanel();
+  updateWikiPanel(data.wiki_progress);
+  if (data.wiki_progress && data.wiki_progress.running && !state.wikiTimer) {
+    startWikiPolling();
+  }
   document.getElementById('unlockAllBtn').style.display = data.manual_locked_count > 0 ? 'inline-flex' : 'none';
 
   // 批量操作下拉
@@ -608,7 +615,13 @@ async function loadSongs(page = 1) {
       badges.push(`<span class="badge-mini badge-dup" title="${escapeHtml(s.from_playlists.join(' / '))}">重×${s.from_playlists.length}</span>`);
     }
     if (s.is_dusty) badges.push('<span class="badge-mini badge-dust">沉底</span>');
-    if (s.locked) badges.push('<span class="badge-mini badge-lock">已锁</span>');
+    if (s.locked) {
+      badges.push('<span class="badge-mini badge-lock">已锁</span>');
+    } else if (s.source === 'unlocked' || s.source === 'manual_draft') {
+      badges.push('<span class="badge-mini badge-review">待复核</span>');
+    } else if (s.source === 'agent' || String(s.source || '').startsWith('llm:')) {
+      badges.push('<span class="badge-mini badge-dup">AI</span>');
+    }
 
     const subParts = [];
     if (s.alia && s.alia.length) subParts.push(s.alia[0]);
@@ -695,12 +708,13 @@ async function applyBatchEdit() {
     showToast('请先选择要批量修改的分类或情绪');
     return;
   }
+  const lock = document.getElementById('batchLockCb')?.checked !== false;
   try {
     const res = await api('/api/songs/batch', {
       method: 'POST',
-      body: JSON.stringify({ song_ids: ids, bucket_id, mood, lock: true }),
+      body: JSON.stringify({ song_ids: ids, bucket_id, mood, lock }),
     });
-    showToast(`已批量修改并锁定 ${res.updated} 首歌曲`);
+    showToast(lock ? `已批量修改并锁定 ${res.updated} 首歌曲` : `已暂存修改 ${res.updated} 首（未锁定，待 AI 复核）`);
     clearSongSelection();
     await loadOverview();
     await loadSongs(state.page);
@@ -709,15 +723,20 @@ async function applyBatchEdit() {
   }
 }
 
-async function unlockSelectedSongs() {
+async function unlockSelectedSongs(reclassify = false) {
   const ids = [...state.selectedIds];
   if (!ids.length) return;
+  if (reclassify && !window.confirm(`确认解锁这 ${ids.length} 首曲目，并按内置规则重新归类？（将放弃当前手动分类）`)) {
+    return;
+  }
   try {
     const res = await api('/api/songs/unlock', {
       method: 'POST',
-      body: JSON.stringify({ song_ids: ids, reclassify: true }),
+      body: JSON.stringify({ song_ids: ids, reclassify }),
     });
-    showToast(`已解锁 ${res.unlocked} 首并恢复自动归类`);
+    showToast(reclassify
+      ? `已解锁 ${res.unlocked} 首并恢复内置规则分类`
+      : `已解锁 ${res.unlocked} 首（保留当前分类，已加入待 AI 精分队列）`);
     clearSongSelection();
     await loadOverview();
     await loadSongs(state.page);
@@ -727,17 +746,35 @@ async function unlockSelectedSongs() {
 }
 
 async function unlockAllSongs() {
-  if (!window.confirm('确认解锁全部手动修改的曲目，并按当前分类规则重新归类？')) return;
+  if (!window.confirm('确认解锁全部手动修改的曲目？\n解锁后会保留你当前的分类结果（不会跳回原规则），并自动加入待 AI 精分队列。')) return;
   try {
     const res = await api('/api/songs/unlock', {
       method: 'POST',
-      body: JSON.stringify({ unlock_all: true, reclassify: true }),
+      body: JSON.stringify({ unlock_all: true, reclassify: false }),
     });
-    showToast(`已解锁 ${res.unlocked} 首歌曲`);
+    showToast(`已解锁 ${res.unlocked} 首（保留当前分类，已加入待 AI 复核队列）`);
     await loadOverview();
     await loadSongs(state.page);
   } catch (e) {
     showToast('操作失败：' + e.message);
+  }
+}
+
+async function copySelectedForAgent() {
+  const ids = [...state.selectedIds];
+  if (!ids.length) return;
+  try {
+    const scope = `ids:${ids.join(',')}`;
+    const data = await api(`/api/agent/export?scope=${encodeURIComponent(scope)}&limit=${Math.min(300, ids.length)}&include_locked=true`);
+    if (!data.exported_count) {
+      showToast('未导出任何曲目');
+      return;
+    }
+    const prompt = buildAgentPromptText(data);
+    await navigator.clipboard.writeText(prompt);
+    showToast(`已复制所选 ${data.exported_count} 首精分提示词，粘贴给 DeepSeek / 豆包 / Agent 即可`);
+  } catch (e) {
+    showToast('导出失败：' + e.message);
   }
 }
 
@@ -764,6 +801,11 @@ async function openLyricDrawer(songId) {
   state.drawerSong = song || { id: songId, name: `歌曲 #${songId}`, primary_artist: '' };
   document.getElementById('drawerSongTitle').textContent = state.drawerSong.name;
   document.getElementById('drawerSongMeta').textContent = state.drawerSong.artists || '';
+  const wikiStrip = document.getElementById('drawerWikiStrip');
+  if (wikiStrip) {
+    wikiStrip.style.display = 'none';
+    wikiStrip.innerHTML = '';
+  }
   document.getElementById('drawerPlayerSlot').style.display = 'none';
   document.getElementById('drawerPlayerSlot').innerHTML = '';
   document.getElementById('drawerLyricBody').innerHTML = '<div class="empty-state">正在加载歌词...</div>';
@@ -785,6 +827,7 @@ async function openLyricDrawer(songId) {
     document.getElementById('drawerAppLink').href = data.app_url;
     document.getElementById('drawerWebLink').href = data.web_url;
     state.drawerOutchainUrl = data.outchain_url;
+    renderDrawerWikiStrip(data.wiki);
 
     const body = document.getElementById('drawerLyricBody');
     if (data.is_instrumental) {
@@ -797,6 +840,36 @@ async function openLyricDrawer(songId) {
   } catch (e) {
     document.getElementById('drawerLyricBody').innerHTML = `<div class="empty-state">加载歌词失败：${escapeHtml(e.message)}</div>`;
   }
+}
+
+function renderDrawerWikiStrip(wiki) {
+  const strip = document.getElementById('drawerWikiStrip');
+  if (!strip) return;
+  if (!wiki) {
+    strip.style.display = 'none';
+    strip.innerHTML = '';
+    return;
+  }
+  const pills = [];
+  (wiki.genres || []).slice(0, 3).forEach((g) => {
+    pills.push(`<span class="wiki-pill is-accent">${escapeHtml(g)}</span>`);
+  });
+  (wiki.tags || []).slice(0, 5).forEach((t) => {
+    pills.push(`<span class="wiki-pill">${escapeHtml(t)}</span>`);
+  });
+  if (wiki.bpm) {
+    pills.push(`<span class="wiki-pill tnum">BPM ${escapeHtml(String(wiki.bpm))}</span>`);
+  }
+  (wiki.ost || []).slice(0, 2).forEach((o) => {
+    pills.push(`<span class="wiki-pill">${escapeHtml(o)}</span>`);
+  });
+  if (!pills.length) {
+    strip.style.display = 'none';
+    strip.innerHTML = '';
+    return;
+  }
+  strip.innerHTML = `<span style="font-size:11.5px;color:var(--ink-muted);margin-right:2px;">官方百科</span>${pills.join('')}`;
+  strip.style.display = 'flex';
 }
 
 function toggleOutchainPlayer() {
@@ -837,11 +910,16 @@ function openEditSongModal(songId) {
     `<option value="${escapeHtml(b.id)}" ${b.id === s.bucket_id ? 'selected' : ''}>${escapeHtml(b.name)}</option>`
   ).join('');
   document.getElementById('editApplyArtistBtn').textContent = `整批应用到「${s.primary_artist}」`;
+  const lockCb = document.getElementById('editLockCb');
+  if (lockCb) lockCb.checked = s.locked || (s.source !== 'unlocked' && s.source !== 'manual_draft');
+  const unlockBtn = document.getElementById('editUnlockOnlyBtn');
+  if (unlockBtn) unlockBtn.style.display = s.locked ? 'inline-flex' : 'none';
   openModal('editSongModal');
 }
 
 async function saveSongEdit() {
   if (!state.editingSong) return;
+  const lock = document.getElementById('editLockCb')?.checked !== false;
   try {
     await api(`/api/songs/${state.editingSong.id}/bucket`, {
       method: 'PATCH',
@@ -850,14 +928,31 @@ async function saveSongEdit() {
         mood: document.getElementById('editMood').value,
         genre: document.getElementById('editGenre').value,
         bucket_id: document.getElementById('editBucket').value,
+        lock,
       }),
     });
     closeModal('editSongModal');
-    showToast('已保存并锁定');
+    showToast(lock ? '已保存并锁定' : '已暂存修改（未锁定，留给 AI 复核）');
     await loadOverview();
     await loadSongs(state.page);
   } catch (e) {
     showToast('保存失败：' + e.message);
+  }
+}
+
+async function unlockEditingSongOnly() {
+  if (!state.editingSong) return;
+  try {
+    await api('/api/songs/unlock', {
+      method: 'POST',
+      body: JSON.stringify({ song_ids: [state.editingSong.id], reclassify: false }),
+    });
+    closeModal('editSongModal');
+    showToast('已解锁并保留当前分类，已加入待 AI 精分队列');
+    await loadOverview();
+    await loadSongs(state.page);
+  } catch (e) {
+    showToast('解锁失败：' + e.message);
   }
 }
 
@@ -1300,7 +1395,7 @@ async function loadSmartAndLocal() {
     const locals = locRes.playlists || [];
     const locWrap = document.getElementById('localPlaylistsBody');
     if (!locals.length) {
-      locWrap.innerHTML = '<div class="empty-state">暂无本地歌单缓存，可从上方选择账号歌单导入。</div>';
+      locWrap.innerHTML = '<div class="empty-state">还没有已导入的歌单记录，可从上方选择账号歌单导入。</div>';
     } else {
       locWrap.innerHTML = locals.map((pl) => {
         const isCur = String(pl.playlist_id) === String(locRes.current_id) && locRes.current_mode === 'single';
@@ -1312,7 +1407,7 @@ async function loadSmartAndLocal() {
             </div>
             <div style="display:flex;gap:6px;">
               ${isCur ? '' : `<button class="btn btn-xs" onclick="switchLocalPlaylist('${escapeJs(pl.playlist_id)}')">切换</button>`}
-              ${isCur ? '' : `<button class="btn btn-xs btn-ghost" onclick="deleteLocalPlaylist('${escapeJs(pl.playlist_id)}')">删缓存</button>`}
+              ${isCur ? '' : `<button class="btn btn-xs btn-ghost" onclick="deleteLocalPlaylist('${escapeJs(pl.playlist_id)}')">移除记录</button>`}
             </div>
           </div>`;
       }).join('');
@@ -1407,7 +1502,7 @@ async function switchLocalPlaylist(pid) {
 async function deleteLocalPlaylist(pid) {
   try {
     await api(`/api/playlists/local/${encodeURIComponent(pid)}`, { method: 'DELETE' });
-    showToast('已删除本地缓存');
+    showToast('已移除该歌单记录');
     await loadSmartAndLocal();
   } catch (e) {
     showToast('删除失败：' + e.message);
@@ -1860,7 +1955,7 @@ async function executeCustomSync() {
   const playlistName = document.getElementById('customPlaylistName').value.trim() || '随心听';
   const mode = document.getElementById('customSyncMode').value;
   if (mode === 'replace' && playlistName !== '随心听') {
-    if (!window.confirm(`覆写刷新「${playlistName}」将移除不在当前筛选结果中的旧歌，确认继续吗？`)) return;
+    if (!window.confirm(`替换更新「${playlistName}」会移除不在当前筛选里的旧歌，确认继续吗？`)) return;
   }
   const btn = document.getElementById('doCustomSyncBtn');
   btn.disabled = true;
@@ -1918,6 +2013,8 @@ function openSettingsModal(tab = 'buckets') {
   document.getElementById('llmBaseUrl').value = (state.overview.llm && state.overview.llm.base_url) || 'https://api.deepseek.com/v1';
   document.getElementById('llmModel').value = (state.overview.llm && state.overview.llm.model) || 'deepseek-chat';
   document.getElementById('llmApiKey').value = '';
+  updateAgentRefinePanel();
+  updateWikiPanel(state.overview.wiki_progress);
   switchSettingsTab(tab);
   openModal('settingsModal');
 }
@@ -1941,8 +2038,8 @@ function renderBucketEditor() {
           <span class="bucket-dot" style="background-color:${escapeHtml(b.color || SOFT_PALETTE[idx % SOFT_PALETTE.length])};"></span>
           <input type="text" class="be-name" value="${escapeHtml(b.name)}" placeholder="分类名" style="width:155px;height:30px;padding:0 8px;border:1px solid var(--border-strong);border-radius:7px;font-size:13px;" />
           <input type="text" class="be-desc" value="${escapeHtml(b.description || '')}" placeholder="简短说明" style="flex:1;min-width:150px;height:30px;padding:0 8px;border:1px solid var(--border);border-radius:7px;font-size:12.5px;" />
-          <label style="font-size:12px;display:inline-flex;align-items:center;gap:4px;cursor:pointer;">
-            <input type="checkbox" class="be-fallback" ${r.fallback ? 'checked' : ''} /> 兜底
+          <label style="font-size:12px;display:inline-flex;align-items:center;gap:4px;cursor:pointer;white-space:nowrap;" title="当一首歌不符合其他分类的条件时，会自动归入这个歌单">
+            <input type="checkbox" class="be-fallback" ${r.fallback ? 'checked' : ''} /> 默认归类
           </label>
           <button class="btn btn-xs btn-danger-text" onclick="removeEditorBucket(${idx})">删除</button>
         </div>
@@ -2034,12 +2131,369 @@ async function saveSettings() {
   }
 }
 
+function updateAgentRefinePanel() {
+  const data = state.overview;
+  if (!data) return;
+  const prog = data.agent_progress || {
+    total_unlocked: 0,
+    ai_refined_count: 0,
+    unrefined_count: data.low_confidence_count || 0,
+    low_confidence_count: data.low_confidence_count || 0,
+    unlocked_review_count: 0,
+  };
+  const scopeSel = document.getElementById('agentScopeSelect');
+  const localScopeSel = document.getElementById('agentLocalScopeSelect');
+  if (scopeSel || localScopeSel) {
+    const prevVal = (localScopeSel && localScopeSel.value) || (scopeSel && scopeSel.value) || 'unrefined';
+    const baseOpts = [
+      { value: 'unrefined', label: `全部未精分（${prog.unrefined_count} 首，自动续批）` },
+      { value: 'low_confidence', label: `不太确定 / 待复核（${prog.low_confidence_count} 首）` },
+      { value: 'unlocked_review', label: `仅解锁待 AI 复核（${prog.unlocked_review_count} 首）` },
+      { value: 'all_unlocked', label: `全部未锁定（${prog.total_unlocked} 首，含已精分）` },
+    ];
+    const bucketOpts = (data.buckets || []).map((b) => ({
+      value: `bucket:${b.id}`,
+      label: `分类「${b.name}」（${b.count} 首）`,
+    }));
+    const html = [...baseOpts, ...bucketOpts]
+      .map((o) => `<option value="${escapeHtml(o.value)}">${escapeHtml(o.label)}</option>`)
+      .join('');
+    [scopeSel, localScopeSel].forEach((sel) => {
+      if (!sel) return;
+      sel.innerHTML = html;
+      if ([...sel.options].some((o) => o.value === prevVal)) sel.value = prevVal;
+    });
+  }
+
+  const badge = document.getElementById('agentCandidateBadge');
+  if (badge) badge.textContent = `未精分 ${prog.unrefined_count} / ${prog.total_unlocked} 首`;
+  const sumEl = document.getElementById('agentProgressSummary');
+  if (sumEl) {
+    sumEl.textContent = `已 AI 精分 ${prog.ai_refined_count} 首 · 未精分 ${prog.unrefined_count} 首 · 已解锁待复核 ${prog.unlocked_review_count} 首`;
+  }
+  const fillEl = document.getElementById('agentProgressFill');
+  if (fillEl) {
+    const pct = prog.total_unlocked > 0 ? Math.round((prog.ai_refined_count / prog.total_unlocked) * 100) : 0;
+    fillEl.style.width = `${pct}%`;
+  }
+  onAgentExportOptionChange();
+  updateLocalAgentPreview();
+}
+
+function switchAgentMode(mode) {
+  state.agentMode = mode === 'web' ? 'web' : 'local';
+  const isLocal = state.agentMode === 'local';
+  const localBox = document.getElementById('agentModeLocal');
+  const webBox = document.getElementById('agentModeWeb');
+  const localBtn = document.getElementById('agentModeLocalBtn');
+  const webBtn = document.getElementById('agentModeWebBtn');
+  if (localBox) localBox.style.display = isLocal ? 'block' : 'none';
+  if (webBox) webBox.style.display = isLocal ? 'none' : 'block';
+  if (localBtn) localBtn.classList.toggle('active', isLocal);
+  if (webBtn) webBtn.classList.toggle('active', !isLocal);
+  if (isLocal) updateLocalAgentPreview();
+}
+
+function onLocalAgentScopeChange() {
+  const localSel = document.getElementById('agentLocalScopeSelect');
+  const webSel = document.getElementById('agentScopeSelect');
+  if (localSel && webSel) {
+    webSel.value = localSel.value;
+    onAgentExportOptionChange();
+  }
+  updateLocalAgentPreview();
+}
+
+function buildLocalAgentInstruction() {
+  const scope = document.getElementById('agentLocalScopeSelect')?.value
+    || document.getElementById('agentScopeSelect')?.value
+    || 'unrefined';
+  const count = getEstimatedScopeTotal(scope);
+  const wp = state.overview?.wiki_progress;
+  const wikiStep = wp && wp.missing_count > 0
+    ? '先运行 scripts/agent_classify.py wiki 补全网易云官方音乐百科缓存，再'
+    : '';
+  const scopeDescMap = {
+    unrefined: '全部尚未精分的未锁定歌曲',
+    low_confidence: '不太确定与已解锁待复核的歌曲',
+    unlocked_review: '手动解锁 / 暂存待复核的歌曲',
+    all_unlocked: '全部未锁定歌曲',
+  };
+  let scopeDesc = scopeDescMap[scope] || '指定范围的未锁定歌曲';
+  if (scope.startsWith('bucket:')) {
+    const bid = scope.slice(7);
+    const b = (state.overview?.buckets || []).find((x) => x.id === bid);
+    scopeDesc = `分类「${b ? b.name : bid}」内的未锁定歌曲`;
+  }
+  return `请直接用你自己的模型自动帮我精分当前歌单：${wikiStep}循环调用 scripts/agent_classify.py export --scope ${scope} --limit 80，分批完成「${scopeDesc}」（当前约 ${count} 首）的四维语义分类，并用 scripts/agent_classify.py apply 自动写回，直到全部处理完成并汇报结果。`;
+}
+
+function updateLocalAgentPreview() {
+  const el = document.getElementById('agentLocalCmdPreview');
+  if (!el) return;
+  el.textContent = buildLocalAgentInstruction();
+}
+
+async function copyLocalAgentInstruction() {
+  try {
+    const text = buildLocalAgentInstruction();
+    await navigator.clipboard.writeText(text);
+    showToast('已复制一键指令，发给 Antigravity / Codex / Claude Code 即可全自动精分');
+  } catch (e) {
+    showToast('复制失败：' + e.message);
+  }
+}
+
+async function refreshAgentProgress() {
+  try {
+    await loadOverview();
+    await loadSongs(state.page);
+    showToast('已刷新最新精分与百科进度');
+  } catch (e) {
+    showToast('刷新失败：' + e.message);
+  }
+}
+
+function getEstimatedScopeTotal(scope) {
+  const data = state.overview;
+  if (!data) return 0;
+  const prog = data.agent_progress || {};
+  if (scope === 'unrefined') return prog.unrefined_count || 0;
+  if (scope === 'low_confidence') return prog.low_confidence_count || 0;
+  if (scope === 'unlocked_review') return prog.unlocked_review_count || 0;
+  if (scope === 'all_unlocked') return prog.total_unlocked || 0;
+  if (scope.startsWith('bucket:')) {
+    const bid = scope.slice(7);
+    const b = (data.buckets || []).find((x) => x.id === bid);
+    return b ? b.count : 0;
+  }
+  return prog.total_unlocked || 0;
+}
+
+function onAgentExportOptionChange() {
+  const scopeSel = document.getElementById('agentScopeSelect');
+  const limitSel = document.getElementById('agentLimitSelect');
+  const batchSel = document.getElementById('agentBatchSelect');
+  if (!scopeSel || !limitSel || !batchSel) return;
+  const scope = scopeSel.value || 'unrefined';
+  const localSel = document.getElementById('agentLocalScopeSelect');
+  if (localSel && localSel.value !== scope) localSel.value = scope;
+  updateLocalAgentPreview();
+  const limit = Number(limitSel.value || 80);
+  const total = getEstimatedScopeTotal(scope);
+  const pages = Math.max(1, Math.ceil(total / limit));
+  const prevOffset = Number(batchSel.value || 0);
+  const opts = [];
+  for (let p = 0; p < pages; p++) {
+    const start = p * limit + 1;
+    const end = Math.min((p + 1) * limit, total || limit);
+    opts.push(`<option value="${p * limit}">第 ${p + 1} 批（${start}–${end}）</option>`);
+  }
+  batchSel.innerHTML = opts.join('');
+  if (scope === 'unrefined') {
+    batchSel.value = '0';
+  } else if (prevOffset < total) {
+    batchSel.value = String(prevOffset);
+  }
+}
+
+function buildAgentPromptText(data) {
+  return [
+    '你是资深音乐编辑，请根据每首歌的歌名、歌手、专辑、年份、歌词摘要以及官方音乐百科（如有），逐首判断最准确的分类归属与四维标签。',
+    '要求：',
+    '1. bucket_id 必须从下方 buckets 列表中选择对应的 id；',
+    '2. language / mood / genre 必须严格从 valid_enums 中选择；',
+    '3. 请覆盖本次给出的全部曲目（共 ' + data.exported_count + ' 首），仅返回合法 JSON：',
+    '{"items":[{"id":歌曲ID,"bucket_id":"...","language":"...","mood":"...","genre":"...","reason":"简短理由"}]}',
+    '',
+    JSON.stringify(data, null, 2),
+  ].join('\n');
+}
+
+function updateWikiPanel(wp) {
+  if (!wp) return;
+  const total = wp.total_songs || 0;
+  const cached = wp.cached_count || 0;
+  const missing = wp.missing_count || 0;
+  const running = !!wp.running;
+  const pct = total > 0 ? Math.min(100, Math.round((cached / total) * 100)) : 0;
+
+  const railPill = document.getElementById('wikiRailPill');
+  if (railPill) {
+    if (running) {
+      railPill.textContent = `${pct}%`;
+      railPill.style.display = 'inline-block';
+    } else if (total > 0 && missing > 0) {
+      railPill.textContent = `${cached}/${total}`;
+      railPill.style.display = 'inline-block';
+    } else if (total > 0 && missing === 0) {
+      railPill.textContent = '已补全';
+      railPill.style.display = 'inline-block';
+    } else {
+      railPill.style.display = 'none';
+    }
+  }
+
+  const badge = document.getElementById('wikiCoverageBadge');
+  if (badge) {
+    badge.textContent = running
+      ? `补全中 ${cached} / ${total} 首`
+      : `已补全 ${cached} / ${total} 首（${pct}%）`;
+  }
+  const fill = document.getElementById('wikiProgressFill');
+  if (fill) fill.style.width = `${pct}%`;
+
+  const startBtn = document.getElementById('wikiEnrichStartBtn');
+  const stopBtn = document.getElementById('wikiEnrichStopBtn');
+  const hint = document.getElementById('wikiLiveHint');
+  if (startBtn) {
+    startBtn.disabled = running || total === 0;
+    if (running) {
+      startBtn.textContent = '正在后台补全...';
+    } else if (missing === 0 && total > 0) {
+      startBtn.textContent = '重新用官方百科校准未锁定歌曲';
+    } else if (cached > 0 && missing > 0) {
+      startBtn.textContent = `继续补全剩余 ${missing} 首官方百科`;
+    } else {
+      startBtn.textContent = '一键补全官方百科并优化分类';
+    }
+  }
+  if (stopBtn) {
+    stopBtn.style.display = running ? 'inline-flex' : 'none';
+    if (!running) {
+      stopBtn.disabled = false;
+      stopBtn.textContent = '暂停';
+    }
+  }
+  if (hint) {
+    if (running) {
+      const done = wp.done || 0;
+      const taskTotal = wp.task_total || missing || total;
+      hint.textContent = `本轮进度 ${done} / ${taskTotal} · 有效命中 ${wp.hit_count || 0} 首`;
+    } else if (wp.error) {
+      hint.textContent = `上次异常：${wp.error}`;
+    } else if (wp.stopped && missing > 0) {
+      hint.textContent = `已安全暂停，已保存 ${cached} 首，随时可断点继续`;
+    } else if (total > 0 && missing === 0) {
+      hint.textContent = `有效命中 ${wp.hit_count || 0} 首（再次整理无需重复拉取）`;
+    } else if (missing > 0) {
+      const estSec = Math.max(2, Math.round(missing * 0.08));
+      hint.textContent = `约需 ${estSec} 秒，随时可暂停并保留进度`;
+    } else {
+      hint.textContent = '';
+    }
+  }
+}
+
+async function startWikiEnrich() {
+  const startBtn = document.getElementById('wikiEnrichStartBtn');
+  if (startBtn) startBtn.disabled = true;
+  try {
+    const res = await api('/api/wiki/enrich', {
+      method: 'POST',
+      body: JSON.stringify({ reclassify_unlocked: true, retry_empty: false }),
+    });
+    if (res.wiki_progress) updateWikiPanel(res.wiki_progress);
+    if (res.already_cached) {
+      showToast(`官方百科已全部补齐，已重新校准 ${res.reclassified || 0} 首未锁定歌曲`);
+      await loadOverview();
+      await loadSongs(state.page);
+      return;
+    }
+    showToast(`已启动后台补全（待补全 ${res.total || 0} 首），可继续浏览曲库`);
+    startWikiPolling();
+  } catch (e) {
+    showToast('启动官方百科补全失败：' + e.message);
+    if (startBtn) startBtn.disabled = false;
+  }
+}
+
+async function stopWikiEnrich() {
+  const stopBtn = document.getElementById('wikiEnrichStopBtn');
+  if (stopBtn) {
+    stopBtn.disabled = true;
+    stopBtn.textContent = '正在暂停...';
+  }
+  try {
+    await api('/api/wiki/stop', { method: 'POST' });
+  } catch (e) {
+    showToast('暂停请求失败：' + e.message);
+  }
+}
+
+function startWikiPolling() {
+  if (state.wikiTimer) clearInterval(state.wikiTimer);
+  state.wikiTimer = setInterval(async () => {
+    try {
+      const st = await api('/api/wiki/status');
+      if (state.overview) state.overview.wiki_progress = st;
+      updateWikiPanel(st);
+      if (!st.running) {
+        clearInterval(state.wikiTimer);
+        state.wikiTimer = null;
+        if (st.error) {
+          showToast('官方百科补全异常：' + st.error);
+        } else if (st.stopped) {
+          showToast(`已暂停补全（已保存 ${st.cached_count} 首，已优化 ${st.reclassified || 0} 首分类）`);
+        } else {
+          showToast(`官方百科补全完成：命中 ${st.hit_count} 首，已优化 ${st.reclassified || 0} 首分类`);
+        }
+        await loadOverview();
+        await loadSongs(state.page);
+      }
+    } catch (_) {
+      clearInterval(state.wikiTimer);
+      state.wikiTimer = null;
+    }
+  }, 1200);
+}
+
+function parseAgentJsonResponse(raw) {
+  let text = String(raw || '').trim();
+  // 去除 DeepSeek R1 等模型的 <think>...</think> 思考块
+  text = text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  // 优先提取 Markdown 代码块
+  const fence = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fence) text = fence[1].trim();
+  try {
+    return JSON.parse(text);
+  } catch (_) {
+    // 兜底提取最外层 JSON 数组或对象（按先出现的外层符号优先，容忍网页版 AI 回复前后的寒暄说明）
+    const firstObj = text.indexOf('{');
+    const lastObj = text.lastIndexOf('}');
+    const firstArr = text.indexOf('[');
+    const lastArr = text.lastIndexOf(']');
+    const tryOrder = [];
+    if (firstArr !== -1 && lastArr > firstArr && (firstObj === -1 || firstArr < firstObj)) {
+      tryOrder.push(text.slice(firstArr, lastArr + 1));
+      if (firstObj !== -1 && lastObj > firstObj) tryOrder.push(text.slice(firstObj, lastObj + 1));
+    } else {
+      if (firstObj !== -1 && lastObj > firstObj) tryOrder.push(text.slice(firstObj, lastObj + 1));
+      if (firstArr !== -1 && lastArr > firstArr) tryOrder.push(text.slice(firstArr, lastArr + 1));
+    }
+    for (const candidate of tryOrder) {
+      try {
+        return JSON.parse(candidate);
+      } catch (_) {}
+    }
+    throw new Error('未能从回复中解析出合法 JSON，请确认复制了完整的 JSON 内容');
+  }
+}
+
 async function copyAgentExportPack() {
   try {
-    const data = await api('/api/agent/export?scope=low_confidence&limit=60');
-    const prompt = `请帮我把以下网易云歌曲精准归类，并仅返回合法 JSON {"items":[{"id":歌曲ID,"bucket_id":"...","language":"...","mood":"...","genre":"...","reason":"简短理由"}]}：\n\n${JSON.stringify(data, null, 2)}`;
+    const scope = document.getElementById('agentScopeSelect')?.value || 'unrefined';
+    const limit = Number(document.getElementById('agentLimitSelect')?.value || 80);
+    const offset = Number(document.getElementById('agentBatchSelect')?.value || 0);
+    const data = await api(`/api/agent/export?scope=${encodeURIComponent(scope)}&limit=${limit}&offset=${offset}`);
+    if (!data.exported_count) {
+      showToast('当前范围内没有待导出的曲目，可切换导出范围');
+      return;
+    }
+    const prompt = buildAgentPromptText(data);
     await navigator.clipboard.writeText(prompt);
-    showToast(`已复制 ${data.exported_count} 首待精分曲目，粘贴给任意 AI 即可`);
+    const remain = Math.max(0, data.total_candidates - (offset + data.exported_count));
+    showToast(`已复制第 ${Math.floor(offset / limit) + 1} 批（${data.exported_count} 首，本范围剩余 ${remain} 首），粘贴给任意 AI 即可`);
   } catch (e) {
     showToast('导出失败：' + e.message);
   }
@@ -2047,21 +2501,26 @@ async function copyAgentExportPack() {
 
 async function applyAgentJsonFromUi() {
   const raw = document.getElementById('agentApplyInput').value.trim();
-  if (!raw) { showToast('请先粘贴 Agent 返回的 JSON'); return; }
+  if (!raw) { showToast('请先粘贴 AI / Agent 返回的 JSON'); return; }
+  const forceLocked = !!document.getElementById('agentForceLockedCb')?.checked;
   try {
-    const cleaned = raw.replace(/^```(?:json)?/i, '').replace(/```$/, '').trim();
-    const parsed = JSON.parse(cleaned);
+    const parsed = parseAgentJsonResponse(raw);
     const items = Array.isArray(parsed) ? parsed : (parsed.items || []);
+    if (!items.length) {
+      showToast('JSON 中未找到 items 曲目数组');
+      return;
+    }
     const res = await api('/api/agent/apply', {
       method: 'POST',
-      body: JSON.stringify({ items }),
+      body: JSON.stringify({ items, force_locked: forceLocked }),
     });
     document.getElementById('agentApplyInput').value = '';
-    showToast(`写入完成：成功 ${res.applied} 首，跳过锁定 ${res.skipped_locked} 首`);
+    const invalidNote = res.invalid ? `，无效 ${res.invalid} 条` : '';
+    showToast(`写入完成：成功 ${res.applied} 首，跳过锁定 ${res.skipped_locked} 首${invalidNote}`);
     await loadOverview();
     await loadSongs(state.page);
   } catch (e) {
-    showToast('JSON 格式有误或写入失败：' + e.message);
+    showToast('解析或写入失败：' + e.message);
   }
 }
 

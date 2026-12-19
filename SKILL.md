@@ -68,16 +68,21 @@ python3 -m venv .venv
 启动后请求 `GET http://127.0.0.1:8765/api/ping` 或 `/api/overview`（或实际顺延后的端口）确认服务已就绪，再将地址提供给用户。用户在浏览器打开页面后可以：
 - 登录网易云（扫码、`extension/` 浏览器插件一键同步，或粘贴 `MUSIC_U` Cookie）。
 - 一键勾选全账号多个歌单或粘贴多个链接合并去重，查看重复/变灰/VIP 歌单体检结果。
+- 免登录、免 API Key 一键补全网易云官方音乐百科（曲风、情绪/场景标签、BPM 与影视动漫关联，持久化缓存至本地 `data/wiki_cache.json`），大幅提升单曲分类准确度；需要更深度精分时还可按批免 Key 导出给网页版 AI 或当前 Agent 续批处理。
 - 一键切换 5 套预设分类模板（系统也会按歌单画像给出推荐模板），或在设置中自由增删大类、编辑匹配规则并即时重算。
 - 通过语种、情绪、曲风、场景多选与排除筛选面板组合找歌，批量微调并锁定单曲或按歌手整批修正。
 - 预览移动对齐 / 复制增量模式下的歌单级曲目 Diff 与同歌手打散洗牌排序后再同步；一键导出变灰无版权歌曲为独立的「灰歌待复活」歌单；查看听歌画像大盘、抽取「沉底考古」盲盒或维护自定义智能歌单。
 
 ### 4. Agent 进阶协同脚本（免 API Key 精分 / AI DJ / 无头维护）
 
-- **免 API Key 协同精分**（直接利用当前 Agent 模型补全低置信度或模糊曲风曲目）：
+- **本地 Agent 免 API Key 全自动精分**（在 Antigravity / Codex / Claude Code 等本地 Agent 中运行时，用户只要说“帮我精分歌单”，Agent 应直接用自身模型循环调用以下脚本全自动完成，无需让用户配置 API Key 或手动复制粘贴 JSON）：
   ```bash
-  ./.venv/bin/python scripts/agent_classify.py export --scope low_confidence --limit 60
-  # 生成 {"items": [{"id": 123, "bucket_id": "...", "language": "...", "mood": "...", "genre": "...", "reason": "..."}]} 后回写：
+  # 1) 查看当前百科覆盖率与待精分进度：
+  ./.venv/bin/python scripts/agent_classify.py status
+  # 2) （可选，推荐）先补全网易云官方音乐百科，自动大幅提升规则准确度并为精分提供官方曲风/情绪/BPM 参考：
+  ./.venv/bin/python scripts/agent_classify.py wiki
+  # 3) 循环导出 -> 由 Agent 自身模型判断 -> 回写（每次 apply 后 unrefined 自动续批下一批，直到 unrefined_count == 0）：
+  ./.venv/bin/python scripts/agent_classify.py export --scope unrefined --limit 80
   ./.venv/bin/python scripts/agent_classify.py apply -i /path/to/refined.json
   ```
 - **自然语言 AI DJ 选曲与推送**（支持多选/排除/屏蔽灰歌/智能打散并直推「随心听」）：
@@ -92,7 +97,7 @@ python3 -m venv .venv
 ## 注意事项
 
 1. 不要修改或删除用户原本的“我喜欢的音乐”（`specialType == 5`）。
-2. 登录凭证仅保存在本地 `data/session.json`，可选的 LLM API Key 仅保存在 `data/llm_config.json`，运行时分类配置保存在 `data/buckets_config.json`，合并工作区保存在 `data/workspace.json`（不修改 Git 跟踪的 `config/buckets.json` 与 `config/templates.json`）。
+2. 登录凭证仅保存在本地 `data/session.json`，可选的 LLM API Key 仅保存在 `data/llm_config.json`，官方音乐百科缓存保存在 `data/wiki_cache.json`，运行时分类配置保存在 `data/buckets_config.json`，合并工作区保存在 `data/workspace.json`（不修改 Git 跟踪的 `config/buckets.json` 与 `config/templates.json`）。
 3. 网易云请求默认不走系统代理（免疫 SOCKS5 代理报错与海外节点风控）；如需显式走环境代理，可设置环境变量 `NETEASE_USE_ENV_PROXY=1`。
 
 更多架构、免环境打包和扩展说明见 [architecture.md](./references/architecture.md)。

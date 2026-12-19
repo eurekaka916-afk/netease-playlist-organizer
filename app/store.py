@@ -32,6 +32,7 @@ class LocalStore:
         self.runtime_buckets_file = self.data_dir / "buckets_config.json"
         self.workspace_file = self.data_dir / "workspace.json"
         self.lyrics_file = self.data_dir / "lyrics_cache.json"
+        self.wiki_file = self.data_dir / "wiki_cache.json"
         self.classifications_file = self.data_dir / "classifications.json"
         self.session_file = self.data_dir / "session.json"
         self.smart_playlists_file = self.data_dir / "smart_playlists.json"
@@ -188,6 +189,15 @@ class LocalStore:
     def save_lyrics_cache(self, cache: Dict[str, str]) -> None:
         self._write_json(self.lyrics_file, cache, private=False)
 
+    # ---------- 网易云官方音乐百科缓存（曲风/情绪标签/语种/BPM/影视关联） ----------
+
+    def get_wiki_cache(self) -> Dict[str, Dict[str, Any]]:
+        data = self._read_json(self.wiki_file, {})
+        return data if isinstance(data, dict) else {}
+
+    def save_wiki_cache(self, cache: Dict[str, Dict[str, Any]]) -> None:
+        self._write_json(self.wiki_file, cache, private=False)
+
     # ---------- 分类结果持久化 ----------
 
     def get_classifications(self) -> Dict[str, Dict[str, Any]]:
@@ -203,11 +213,12 @@ class LocalStore:
         language: Optional[str] = None,
         mood: Optional[str] = None,
         genre: Optional[str] = None,
+        lock: bool = True,
         reason: str = "手动微调",
     ) -> Dict[str, Any]:
         all_items = self.get_classifications()
         sid = str(song_id)
-        entry = all_items.get(sid, {})
+        entry = dict(all_items.get(sid) or {})
         if bucket_id:
             entry["bucket_id"] = bucket_id
         if language:
@@ -216,12 +227,13 @@ class LocalStore:
             entry["mood"] = mood
         if genre:
             entry["genre"] = genre
+        is_locked = bool(lock)
         entry.update(
             {
-                "source": "manual",
-                "confidence": "high",
-                "locked": True,
-                "reason": reason,
+                "source": "manual" if is_locked else "manual_draft",
+                "confidence": "high" if is_locked else "low",
+                "locked": is_locked,
+                "reason": reason if is_locked else "手动暂存（待 AI 复核）",
                 "updated_at": int(time.time()),
             }
         )
@@ -243,6 +255,7 @@ class LocalStore:
         all_items = self.get_classifications()
         now = int(time.time())
         updated = 0
+        is_locked = bool(lock)
         for raw_id in song_ids:
             sid = str(raw_id)
             entry = dict(all_items.get(sid) or {})
@@ -256,10 +269,10 @@ class LocalStore:
                 entry["genre"] = genre
             entry.update(
                 {
-                    "source": "manual",
-                    "confidence": "high",
-                    "locked": bool(lock),
-                    "reason": reason,
+                    "source": "manual" if is_locked else "manual_draft",
+                    "confidence": "high" if is_locked else "low",
+                    "locked": is_locked,
+                    "reason": reason if is_locked else "批量暂存（待 AI 复核）",
                     "updated_at": now,
                 }
             )
@@ -272,16 +285,20 @@ class LocalStore:
     def unlock_songs(
         self, song_ids: Optional[List[int | str]] = None, unlock_all: bool = False
     ) -> int:
+        """解除锁定并保留当前分类，同时将置信度重置为 low、标记为 unlocked，使其自动进入待 AI 精分队列。"""
         all_items = self.get_classifications()
         targets = None if unlock_all else {str(x) for x in (song_ids or [])}
         unlocked = 0
+        now = int(time.time())
         for sid, entry in all_items.items():
             if not isinstance(entry, dict) or not entry.get("locked"):
                 continue
             if unlock_all or (targets is not None and sid in targets):
                 entry["locked"] = False
-                if entry.get("source") == "manual":
-                    entry["source"] = "unlocked"
+                entry["confidence"] = "low"
+                entry["source"] = "unlocked"
+                entry["reason"] = "已解锁（保留当前分类，待 AI 复核）"
+                entry["updated_at"] = now
                 unlocked += 1
         if unlocked:
             self.save_classifications(all_items)

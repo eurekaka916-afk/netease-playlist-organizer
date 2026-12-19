@@ -10,14 +10,55 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from app.server import apply_agent_classifications, export_songs_for_agent
+from app.server import (
+    _compute_agent_progress,
+    _compute_wiki_progress,
+    _reclassify_rule_songs_with_wiki,
+    apply_agent_classifications,
+    build_enriched_songs,
+    enrich_wiki_for_songs,
+    export_songs_for_agent,
+    store,
+)
+
+
+def cmd_status(_args: argparse.Namespace) -> None:
+    ws = store.get_workspace() or {}
+    songs = ws.get("songs") or []
+    items = build_enriched_songs()
+    out = {
+        "playlist_name": ws.get("name") or "",
+        "total_songs": len(songs),
+        "wiki_progress": _compute_wiki_progress(songs),
+        "agent_progress": _compute_agent_progress(items),
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+
+
+def cmd_wiki(args: argparse.Namespace) -> None:
+    ws = store.get_workspace() or {}
+    songs = ws.get("songs") or []
+    if not songs:
+        print("当前工作区尚未导入歌单。", file=sys.stderr)
+        sys.exit(1)
+    res = enrich_wiki_for_songs(songs, retry_empty=args.retry_empty)
+    reclassified = 0 if args.no_reclassify else _reclassify_rule_songs_with_wiki(songs)
+    out = {
+        "ok": True,
+        **res,
+        "reclassified": reclassified,
+        "wiki_progress": _compute_wiki_progress(songs),
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2))
 
 
 def cmd_export(args: argparse.Namespace) -> None:
     payload = export_songs_for_agent(
         scope=args.scope,
         limit=args.limit,
+        offset=args.offset,
         with_lyrics=not args.no_lyrics,
+        include_locked=args.include_locked,
     )
     text = json.dumps(payload, ensure_ascii=False, indent=2)
     if args.output:
@@ -57,13 +98,23 @@ def main() -> None:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
+    p_status = sub.add_parser("status", help="查看当前歌单的官方百科覆盖率与 Agent 精分进度")
+    p_status.set_defaults(func=cmd_status)
+
+    p_wiki = sub.add_parser("wiki", help="补全当前歌单缺失的网易云官方音乐百科缓存并自动校准未锁定分类")
+    p_wiki.add_argument("--no-reclassify", action="store_true", help="仅拉取缓存，不重算分类")
+    p_wiki.add_argument("--retry-empty", action="store_true", help="重试先前标记为空的曲目")
+    p_wiki.set_defaults(func=cmd_wiki)
+
     p_exp = sub.add_parser("export", help="导出待精分曲目与当前分类方案定义")
     p_exp.add_argument(
         "--scope",
-        default="low_confidence",
-        help="筛选范围：low_confidence（默认）| all_unlocked | unclassified | bucket:<bucket_id>",
+        default="unrefined",
+        help="筛选范围：unrefined（默认，全部尚未 AI 精分的未锁定曲目）| low_confidence | unlocked_review | all_unlocked | unclassified | bucket:<bucket_id> | ids:<id1,id2>",
     )
     p_exp.add_argument("--limit", type=int, default=80, help="单次导出曲目上限（默认 80，最多 300）")
+    p_exp.add_argument("--offset", type=int, default=0, help="起始偏移量（用于分批导出，默认 0）")
+    p_exp.add_argument("--include-locked", action="store_true", help="包含已锁定曲目（默认跳过）")
     p_exp.add_argument("--no-lyrics", action="store_true", help="不附带歌词摘要以节省上下文")
     p_exp.add_argument("-o", "--output", help="输出 JSON 文件路径（省略则打印到标准输出）")
     p_exp.set_defaults(func=cmd_export)
