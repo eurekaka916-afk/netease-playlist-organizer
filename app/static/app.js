@@ -802,7 +802,14 @@ async function openLyricDrawer(songId) {
   document.getElementById('drawerSongTitle').textContent = state.drawerSong.name;
   document.getElementById('drawerSongMeta').textContent = state.drawerSong.artists || '';
   const wikiStrip = document.getElementById('drawerWikiStrip');
-  if (wikiStrip) {
+  if (song && song.has_wiki) {
+    renderDrawerWikiStrip({
+      genres: song.wiki_genres || [],
+      tags: song.wiki_tags || [],
+      bpm: song.bpm,
+      ost: song.wiki_ost || [],
+    });
+  } else if (wikiStrip) {
     wikiStrip.style.display = 'none';
     wikiStrip.innerHTML = '';
   }
