@@ -107,7 +107,7 @@ export function createRelayClient({
         }
         throw new RelayError({
           code: "NETWORK",
-          message: "连不上中转服务，检查一下网络，或到「我的」里确认中转地址。",
+          message: "连不上转发服务。如果你手机开着 VPN / 梯子，网页打开后请先关掉梯子再点一次；若在微信或自带浏览器里受限，请点右上角用 Safari / Chrome / Edge 打开。",
           network: true,
         });
       }
@@ -248,7 +248,7 @@ export function createRelayClient({
     ping: (o) => request("/ping", { auth: false, ...o }),
     getPlaylist: (id, o) => request("/playlist", { query: { id }, auth: "optional", timeoutMs: 40000, ...o }),
     getWiki: (idList, o) => request("/wiki", { query: { ids: idList.join(",") }, auth: false, timeoutMs: 40000, ...o }),
-    qrCreate: (o) => request("/auth/qr/create", { method: "POST", body: {}, auth: false, idempotent: false, ...o }),
+    qrCreate: (o) => request("/auth/qr/create", { method: "POST", auth: false, idempotent: true, ...o }),
     qrCheck: (unikey, o) => request("/auth/qr/check", { query: { unikey }, auth: false, ...o }),
     getMe: (o) => request("/me", o),
     getMyPlaylists: (includeSubscribed = false, o) =>
