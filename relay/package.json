@@ -1,0 +1,17 @@
+{
+  "name": "npo-relay",
+  "version": "2.3.0",
+  "private": true,
+  "description": "网易云歌单整理器手机在线版的无状态中转服务（零运行时依赖）",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "main": "src/core.js",
+  "scripts": {
+    "start": "node adapters/node-server.js",
+    "test": "node --test"
+  }
+}
+

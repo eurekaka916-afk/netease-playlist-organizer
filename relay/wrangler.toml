@@ -1,0 +1,18 @@
+name = "npo-relay"
+main = "adapters/worker.js"
+compatibility_date = "2024-09-01"
+
+# 注意：Cache API 在 *.workers.dev 域名下通常不生效，建议在 Cloudflare 控制台绑定自定义域名。
+# 不生效时百科缓存会退化为单个实例内存缓存，功能不受影响，只是上游请求变多。
+
+[vars]
+# 允许访问中转的前端来源，逗号分隔。生产环境改成你的前端域名，例如 https://yourname.github.io
+ALLOW_ORIGINS = "https://YOUR-NAME.github.io,http://localhost:*"
+# 以下为可选项，按需取消注释
+# WIKI_TTL_DAYS = "30"
+# RATE_LIMIT_READ = "90"
+# RATE_LIMIT_WIKI = "120"
+# RATE_LIMIT_WRITE = "90"
+# RATE_LIMIT_LOGIN = "12"
+# RATE_LIMIT_SMS = "3"
+# LOG_LEVEL = "error"
