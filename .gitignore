@@ -22,3 +22,8 @@ Thumbs.db
 *.tmp
 .vscode/
 .idea/
+
+node_modules/
+relay/.wrangler/
+web/dev/tmp/
+web/test/fixtures/expected/
