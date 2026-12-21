@@ -1,0 +1,53 @@
+name: 部署手机在线版到 GitHub Pages
+
+# 只发布 web/ 里运行需要的文件（不含测试、开发脚本）。
+# 中转地址从仓库变量 RELAY_URL 读取，写进 js/config.js，不用改代码。
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "web/**"
+      - ".github/workflows/pages.yml"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    if: ${{ vars.RELAY_URL != '' }}
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 整理要发布的文件
+        env:
+          RELAY_URL: ${{ vars.RELAY_URL }}
+        run: |
+          set -e
+          if [ -z "$RELAY_URL" ]; then
+            echo "未设置仓库变量 RELAY_URL，请先在 Settings -> Secrets and variables -> Actions -> Variables 里添加" >&2
+            exit 1
+          fi
+          mkdir -p _site
+          cp -r web/index.html web/manifest.webmanifest web/sw.js web/css web/icons web/js _site/
+          printf 'export const DEFAULT_RELAY_URL = "%s";\n' "$RELAY_URL" > _site/js/config.js
+          touch _site/.nojekyll
+          find _site -type f | sort
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - id: deployment
+        uses: actions/deploy-pages@v4
