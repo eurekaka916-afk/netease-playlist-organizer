@@ -31,7 +31,7 @@ STATIC_DIR = BUNDLE_DIR / "app" / "static"
 store = LocalStore(RUNTIME_DIR, BUNDLE_DIR)
 provider = NeteaseProvider(store.session_file)
 
-app = FastAPI(title="歌单自动整理器 · Netease Playlist Organizer", version="2.2.0")
+app = FastAPI(title="歌单自动整理器 · Netease Playlist Organizer", version="2.3.0")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 # 仅允许本机页面与浏览器扩展向本地回环端口发起跨域请求（供 Chrome/Edge 插件一键传递登录态）
@@ -71,6 +71,7 @@ _wiki_state: Dict[str, Any] = {
 }
 
 LANG_ORDER = list(kb.VALID_LANGUAGES)
+SUBGENRE_NONE = "未细分"
 MOOD_ORDER = list(kb.VALID_MOODS)
 GENRE_ORDER = list(kb.VALID_GENRES)
 TAG_ORDER = [
@@ -616,6 +617,7 @@ def _build_enriched_songs() -> List[Dict[str, Any]]:
                 "has_wiki": bool(wiki),
                 "bpm": wiki.get("bpm") if wiki else None,
                 "wiki_genres": (wiki.get("genres") or [])[:3] if wiki else [],
+                "subgenres": PlaylistClassifier.wiki_subgenres(wiki) if wiki else [],
                 "wiki_tags": (wiki.get("tags") or [])[:5] if wiki else [],
                 "wiki_ost": (wiki.get("ost") or [])[:2] if wiki else [],
             }
@@ -661,6 +663,8 @@ def normalize_filter_spec(raw: Dict[str, Any]) -> Dict[str, Any]:
         "exclude_moods": _as_list("exclude_moods"),
         "genres": _as_list("genres", "genre"),
         "exclude_genres": _as_list("exclude_genres"),
+        "subgenres": _as_list("subgenres", "subgenre"),
+        "exclude_subgenres": _as_list("exclude_subgenres"),
         "tags": _as_list("tags", "tag"),
         "exclude_tags": _as_list("exclude_tags"),
         "year_min": _as_int("year_min"),
@@ -695,6 +699,12 @@ def matches_filters(
         if spec["genres"] and item["genre"] not in spec["genres"]:
             return False
         if spec["exclude_genres"] and item["genre"] in spec["exclude_genres"]:
+            return False
+    if ignore_dim != "subgenre":
+        item_subs = item.get("subgenres") or [SUBGENRE_NONE]
+        if spec.get("subgenres") and not any(s in item_subs for s in spec["subgenres"]):
+            return False
+        if spec.get("exclude_subgenres") and any(s in item_subs for s in spec["exclude_subgenres"]):
             return False
     if ignore_dim != "tag":
         if spec["tags"] and not any(t in item["tags"] for t in spec["tags"]):
@@ -821,8 +831,8 @@ def _sort_facet_items(counter: Counter, order_list: List[str]) -> List[Dict[str,
 
 
 def _compute_facets_from_spec(all_items: List[Dict[str, Any]], spec: Dict[str, Any]) -> Dict[str, Any]:
-    lang_c, mood_c, genre_c, tag_c = Counter(), Counter(), Counter(), Counter()
-    lang_total = mood_total = genre_total = tag_total = 0
+    lang_c, mood_c, genre_c, tag_c, sub_c = Counter(), Counter(), Counter(), Counter(), Counter()
+    lang_total = mood_total = genre_total = tag_total = sub_total = 0
 
     for it in all_items:
         if matches_filters(it, spec, ignore_dim="language"):
@@ -834,15 +844,22 @@ def _compute_facets_from_spec(all_items: List[Dict[str, Any]], spec: Dict[str, A
         if matches_filters(it, spec, ignore_dim="genre"):
             genre_c[it["genre"]] += 1
             genre_total += 1
+        if matches_filters(it, spec, ignore_dim="subgenre"):
+            sub_total += 1
+            for sg in (it.get("subgenres") or [SUBGENRE_NONE]):
+                sub_c[sg] += 1
         if matches_filters(it, spec, ignore_dim="tag"):
             tag_total += 1
             for t in it["tags"]:
                 tag_c[t] += 1
 
+    sub_options = _sort_facet_items(sub_c, [])
+    sub_options.sort(key=lambda o: o["value"] == SUBGENRE_NONE)
     return {
         "language": {"total": lang_total, "options": _sort_facet_items(lang_c, LANG_ORDER)},
         "mood": {"total": mood_total, "options": _sort_facet_items(mood_c, MOOD_ORDER)},
         "genre": {"total": genre_total, "options": _sort_facet_items(genre_c, GENRE_ORDER)},
+        "subgenre": {"total": sub_total, "options": sub_options},
         "tag": {"total": tag_total, "options": _sort_facet_items(tag_c, TAG_ORDER)},
     }
 
@@ -1603,6 +1620,8 @@ class CustomSyncBody(BaseModel):
     genre: str = "all"
     genres: Optional[List[str]] = None
     exclude_genres: Optional[List[str]] = None
+    subgenres: Optional[List[str]] = None
+    exclude_subgenres: Optional[List[str]] = None
     tag: str = "all"
     tags: Optional[List[str]] = None
     exclude_tags: Optional[List[str]] = None
@@ -1675,7 +1694,7 @@ def index_page():
 @app.get("/api/ping")
 def api_ping():
     """供浏览器插件自动发现正在运行的本地控制台端口。"""
-    return {"ok": True, "app": "netease-playlist-organizer", "version": "2.2.0"}
+    return {"ok": True, "app": "netease-playlist-organizer", "version": "2.3.0"}
 
 
 # ---------- 核心概览、歌单体检与模板接口 ----------
@@ -1896,6 +1915,8 @@ def api_songs(
     genre: str = Query(default="all"),
     genres: str = Query(default=""),
     exclude_genres: str = Query(default=""),
+    subgenres: str = Query(default=""),
+    exclude_subgenres: str = Query(default=""),
     tag: str = Query(default="all"),
     tags: str = Query(default=""),
     exclude_tags: str = Query(default=""),
@@ -1925,6 +1946,8 @@ def api_songs(
             "genre": genre,
             "genres": genres,
             "exclude_genres": exclude_genres,
+            "subgenres": subgenres,
+            "exclude_subgenres": exclude_subgenres,
             "tag": tag,
             "tags": tags,
             "exclude_tags": exclude_tags,
@@ -2835,6 +2858,8 @@ def api_export_filtered(
     genre: str = Query(default="all"),
     genres: str = Query(default=""),
     exclude_genres: str = Query(default=""),
+    subgenres: str = Query(default=""),
+    exclude_subgenres: str = Query(default=""),
     tag: str = Query(default="all"),
     tags: str = Query(default=""),
     exclude_tags: str = Query(default=""),
@@ -2862,6 +2887,8 @@ def api_export_filtered(
             "genre": genre,
             "genres": genres,
             "exclude_genres": exclude_genres,
+            "subgenres": subgenres,
+            "exclude_subgenres": exclude_subgenres,
             "tag": tag,
             "tags": tags,
             "exclude_tags": exclude_tags,
@@ -3320,3 +3347,4 @@ def api_agent_apply(body: AgentApplyBody):
     if not body.items:
         raise HTTPException(status_code=400, detail="items 不能为空")
     return apply_agent_classifications(body.items, force_locked=body.force_locked, source_label="agent")
+
