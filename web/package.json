@@ -1,0 +1,8 @@
+{
+  "name": "npo-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/regex.test.mjs test/unit.test.mjs test/parity.test.mjs"
+  }
+}
