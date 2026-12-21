@@ -145,6 +145,22 @@ class PlaylistClassifier:
         return None
 
     @classmethod
+    def wiki_subgenres(cls, wiki: Optional[Dict[str, Any]]) -> List[str]:
+        """提取官方二级曲风（如「流行-华语流行」取「华语流行」），最多 3 个，去重保序。"""
+        w = cls._valid_wiki(wiki)
+        if not w:
+            return []
+        out: List[str] = []
+        for g in (w.get("genres") or []):
+            text = str(g).strip()
+            if "-" not in text:
+                continue
+            sub = text.split("-", 1)[1].strip()
+            if sub and sub not in out:
+                out.append(sub)
+        return out[:3]
+
+    @classmethod
     def _map_wiki_mood(cls, wiki: Optional[Dict[str, Any]]) -> Optional[str]:
         w = cls._valid_wiki(wiki)
         if not w:
@@ -748,6 +764,7 @@ class PlaylistClassifier:
             "language": language,
             "mood": mood,
             "genre": genre,
+            "subgenres": self.wiki_subgenres(w),
             "tags": tags,
             "confidence": confidence,
             "source": source,
