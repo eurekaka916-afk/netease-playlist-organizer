@@ -353,14 +353,14 @@ input.switch[type="checkbox"]:checked::after { left: 29px; }
 .drawer-body .card { margin: 10px 0; }
 
 /* ---------- 整理 ---------- */
-.hero { padding: 0 0 16px; }
+.hero { padding: 0 0 28px; }
 .hero-card { margin: 8px 16px; padding: 16px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); box-shadow: var(--shadow-card); border-top: 3px solid var(--brand); }
 .hero-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .hero-title { font-size: 20px; font-weight: 700; }
 .hero-text { color: var(--ink-secondary); margin: 4px 0 12px; font-size: 14px; }
-.picker-actions { margin-top: 12px; display: flex; }
+.picker-actions { position: sticky; bottom: 8px; z-index: 4; margin-top: 12px; padding-top: 10px; display: flex; background: linear-gradient(180deg, rgba(255, 255, 255, 0) 0%, var(--surface) 28%); }
 .picker-drawer-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; }
-.pick-list-inline { max-height: 44vh; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+.pick-list-inline { overflow: visible; }
 .loading-compact { padding: 24px 0; }
 .sub-entry { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .sub-entry-inline { margin-top: 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-subtle); }
