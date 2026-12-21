@@ -18,6 +18,7 @@ function escapeRegex(s) {
 export function compileOriginRule(rule) {
   const raw = rule.trim().toLowerCase();
   if (raw === "*") return null;
+  if (raw === "null") return /^null$/;
   let rest = raw;
   let scheme = "https?://";
   const m = /^(https?):\/\//.exec(rest);
