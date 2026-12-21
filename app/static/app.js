@@ -24,6 +24,12 @@ const DIM_META = {
     incKey: 'tags',
     excKey: 'exclude_tags',
   },
+  subgenre: {
+    title: '筛选细分曲风（支持多选与排除）',
+    hint: '网易云官方二级曲风，如华语流行、中文说唱、日系摇滚。需先补全官方百科。',
+    incKey: 'subgenres',
+    excKey: 'exclude_subgenres',
+  },
 };
 
 const MOOD_CLASS = {
@@ -82,6 +88,8 @@ function createEmptyFilters() {
     exclude_moods: [],
     genres: [],
     exclude_genres: [],
+    subgenres: [],
+    exclude_subgenres: [],
     tags: [],
     exclude_tags: [],
     year_min: null,
@@ -340,6 +348,8 @@ function buildSongQueryParams(extra = {}) {
   if (f.exclude_moods.length) params.set('exclude_moods', f.exclude_moods.join(','));
   if (f.genres.length) params.set('genres', f.genres.join(','));
   if (f.exclude_genres.length) params.set('exclude_genres', f.exclude_genres.join(','));
+  if (f.subgenres.length) params.set('subgenres', f.subgenres.join(','));
+  if (f.exclude_subgenres.length) params.set('exclude_subgenres', f.exclude_subgenres.join(','));
   if (f.tags.length) params.set('tags', f.tags.join(','));
   if (f.exclude_tags.length) params.set('exclude_tags', f.exclude_tags.join(','));
   if (f.year_min) params.set('year_min', String(f.year_min));
@@ -363,6 +373,8 @@ function buildFilterPayloadObject() {
     exclude_moods: f.exclude_moods,
     genres: f.genres,
     exclude_genres: f.exclude_genres,
+    subgenres: f.subgenres,
+    exclude_subgenres: f.exclude_subgenres,
     tags: f.tags,
     exclude_tags: f.exclude_tags,
     year_min: f.year_min,
@@ -432,7 +444,7 @@ function syncSimpleFilterControls() {
 
 function renderFilterSummary() {
   const f = state.filters;
-  ['language', 'mood', 'genre', 'tag'].forEach((dim) => {
+  ['language', 'mood', 'genre', 'subgenre', 'tag'].forEach((dim) => {
     const meta = DIM_META[dim];
     const inc = f[meta.incKey] || [];
     const exc = f[meta.excKey] || [];
@@ -454,7 +466,7 @@ function renderFilterSummary() {
     const b = (state.overview.buckets || []).find((x) => x.id === f.bucket);
     chips.push({ label: b ? b.name : f.bucket, exclude: false, rm: `clearChip('bucket')` });
   }
-  ['language', 'mood', 'genre', 'tag'].forEach((dim) => {
+  ['language', 'mood', 'genre', 'subgenre', 'tag'].forEach((dim) => {
     const meta = DIM_META[dim];
     (f[meta.incKey] || []).forEach((v) => {
       chips.push({ label: v, exclude: false, rm: `removeChipVal('${meta.incKey}','${escapeJs(v)}')` });
@@ -524,6 +536,13 @@ function openFacetModal(dim) {
   const meta = DIM_META[dim];
   document.getElementById('facetModalTitle').textContent = meta.title;
   document.getElementById('facetModalHint').textContent = meta.hint;
+  if (dim === 'subgenre') {
+    const opts = state.facets.subgenre.options || [];
+    const none = opts.find((o) => o.value === '未细分');
+    const total = state.facets.subgenre.total || 0;
+    const covered = total - (none ? none.count : 0);
+    document.getElementById('facetModalHint').textContent = `${meta.hint} 当前已细分 ${covered} / ${total} 首。`;
+  }
   renderFacetModalPills();
   openModal('facetModal');
 }
@@ -649,6 +668,7 @@ async function loadSongs(page = 1) {
             <span class="meta-pill lang">${escapeHtml(s.language)}</span>
             <span class="meta-pill ${moodCls}">${escapeHtml(s.mood)}</span>
             <span class="meta-pill">${escapeHtml(s.genre)}</span>
+            ${(s.subgenres && s.subgenres.length) ? `<span class="meta-pill sub" title="${escapeHtml(s.subgenres.join(' / '))}">${escapeHtml(s.subgenres[0])}</span>` : ''}
           </div>
         </td>
         <td>

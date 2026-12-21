@@ -658,8 +658,8 @@ a:focus-visible {
 
 .search-box {
   position: relative;
-  flex: 1 1 220px;
-  min-width: 180px;
+  flex: 1 1 120px;
+  min-width: 120px;
 }
 
 .search-box input {
@@ -681,7 +681,7 @@ a:focus-visible {
 
 .facet-btn {
   height: 34px;
-  padding: 0 11px;
+  padding: 0 9px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   background-color: var(--surface-subtle);
@@ -1027,6 +1027,11 @@ table.song-table tbody tr.selected td {
 .meta-pill.lang {
   background-color: #f0f4fa;
   color: #3a527a;
+}
+
+.meta-pill.sub {
+  background-color: #f6f1fb;
+  color: #6b4a96;
 }
 
 .meta-pill.mood-warm {
