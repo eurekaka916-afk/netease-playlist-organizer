@@ -1,6 +1,6 @@
 // 离线壳：只缓存应用自身的静态文件，不碰 /v1/ 接口和任何跨域请求。
 // 更新应用时改 VERSION，激活时会清掉旧版本的缓存。
-const VERSION = "2.3.0-r7";
+const VERSION = "2.3.0-r8";
 const CACHE = `npo-shell-${VERSION}`;
 
 const SHELL = [
@@ -30,6 +30,7 @@ const SHELL = [
   "./js/ui/importer.js",
   "./js/ui/import-form.js",
   "./js/ui/my-playlists.js",
+  "./js/ui/bucket-editor.js",
   "./js/ui/ai-refine.js",
   "./js/ui/song-list.js",
   "./js/ui/song-sheet.js",
