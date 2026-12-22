@@ -1,26 +1,78 @@
-// 「整理」标签：导入、百科补全进度、模板切换、大类胶囊与歌曲列表。
-import { h, clear, progressBar, updateBar, toast, pct } from "./dom.js";
+// 「整理」标签：导入、单歌单/多歌单切换、模板与自定义分类、百科补全进度、大类胶囊与滚动自动折叠头部。
+import { h, clear, progressBar, toast } from "./dom.js";
 import { openDrawer } from "./drawer.js";
 import { createSongList } from "./song-list.js";
 import { openSongSheet } from "./song-sheet.js";
 import { createLoginPanels } from "./login-panels.js";
 import { createMyPlaylistsPicker, openLinkImportDrawer, openMyPlaylistsDrawer } from "./my-playlists.js";
 import { openAiRefineDrawer, getPendingAiItems } from "./ai-refine.js";
+import { openBucketEditorDrawer } from "./bucket-editor.js";
+import { findFallbackBucket } from "./context.js";
 import { avatar } from "./tab-me.js";
 
 export function mountOrganize(ctx, root, { importer }) {
-  const head = h("header.page-head", h("h1", "整理"), h("button.btn.btn-ghost", { type: "button", id: "add-playlist-btn" }, "添加歌单"));
+  const head = h(
+    "header.page-head",
+    h("h1", "整理"),
+    h("button.btn.btn-ghost", { type: "button", id: "add-playlist-btn" }, "切换/合并歌单"),
+  );
   const accountSlot = h("div.account-slot");
   const hero = h("section.hero");
-  const templateSlot = h("div.slot");
-  const progressSlot = h("div.slot");
+  const sourceSlot = h("div.slot.source-slot");
+  const templateSlot = h("div.slot.template-slot");
+  const progressSlot = h("div.slot.progress-slot");
   const capsuleSlot = h("div.capsules", { role: "tablist", "aria-label": "大类" });
+  const expandTopBtn = h(
+    "button.capsule-expand-btn",
+    {
+      type: "button",
+      id: "expand-top-btn",
+      "aria-label": "展开顶部面板",
+      onclick: () => setCollapsed(false, { manual: true }),
+    },
+    "展开",
+  );
+  const stickyBar = h("div.organize-sticky-bar", capsuleSlot, expandTopBtn);
   const list = createSongList(ctx, { onOpen: (item) => openSongSheet(ctx, item.id), emptyText: "这个大类里还没有歌" });
   const listWrap = h("div.list-wrap", list.el);
-  const body = h("div.organize-body", templateSlot, progressSlot, capsuleSlot, listWrap);
+  const body = h("div.organize-body", sourceSlot, templateSlot, progressSlot, stickyBar, listWrap);
   root.append(head, accountSlot, hero, body);
 
-  head.querySelector("#add-playlist-btn").addEventListener("click", openAddDrawer);
+  head.querySelector("#add-playlist-btn").addEventListener("click", () => openSwitchOrMergeDrawer(true));
+
+  // ---------- 歌曲列表下滑自动折叠上部区域（只保留分类胶囊吸顶） ----------
+  let collapsed = false;
+  let lastScrollTop = 0;
+  let lockUntil = 0;
+
+  function setCollapsed(next, { manual = false } = {}) {
+    const val = Boolean(next) && ctx.ws.songs.length > 0;
+    if (val === collapsed) return;
+    collapsed = val;
+    lockUntil = Date.now() + (manual ? 360 : 240);
+    root.classList.toggle("is-scrolled", collapsed);
+  }
+
+  list.el.addEventListener(
+    "scroll",
+    () => {
+      if (!ctx.ws.songs.length) return;
+      const top = list.el.scrollTop;
+      const delta = top - lastScrollTop;
+      lastScrollTop = top;
+      const now = Date.now();
+      if (now < lockUntil) return;
+      if (!collapsed && top > 36 && delta > 6) {
+        // 列表本身有足够多的可滚内容时才折叠，避免临界高度跳动
+        if (list.el.scrollHeight - list.el.clientHeight > 72) {
+          setCollapsed(true);
+        }
+      } else if (collapsed && top <= 6) {
+        setCollapsed(false);
+      }
+    },
+    { passive: true },
+  );
 
   // ---------- 登录与账号（首页顶部） ----------
   let accountKey = "";
@@ -36,7 +88,7 @@ export function mountOrganize(ctx, root, { importer }) {
   function renderAccount() {
     const has = ctx.ws.songs.length > 0;
     const key = `${ctx.session ? "in" : "out"}:${has ? "list" : "empty"}`;
-    if (key === accountKey) return; // 避免二维码流程进行中被重绘
+    if (key === accountKey) return;
     accountKey = key;
     if (inlineLogin) {
       inlineLogin.stop();
@@ -49,12 +101,16 @@ export function mountOrganize(ctx, root, { importer }) {
         h(
           "div.account-strip",
           avatar(acc),
-          h("div.account-strip-main", h("div.account-name", acc.nickname || "已登录"), h("div.muted", has ? "已登录，可以直接把歌单写进你的账号" : "已登录，在下方勾选歌单就能开始整理")),
+          h(
+            "div.account-strip-main",
+            h("div.account-name", acc.nickname || "已登录"),
+            h("div.muted", has ? "已登录，分好类的歌单可直接写进账号" : "已登录，在下方勾选歌单就能开始整理"),
+          ),
           has
             ? h(
                 "button.btn.btn-small",
-                { type: "button", id: "home-my-playlists-btn", onclick: () => openMyPlaylistsDrawer(ctx, { importer, allowReplace: true }) },
-                "我的歌单",
+                { type: "button", id: "home-my-playlists-btn", onclick: () => openSwitchOrMergeDrawer(true) },
+                "切换歌单",
               )
             : null,
         ),
@@ -80,19 +136,89 @@ export function mountOrganize(ctx, root, { importer }) {
     }
   }
 
-  function openAddDrawer() {
+  function openSwitchOrMergeDrawer(defaultReplace = true) {
     if (ctx.session) {
-      openMyPlaylistsDrawer(ctx, { importer, allowReplace: true });
+      openMyPlaylistsDrawer(ctx, { importer, allowReplace: true, defaultReplace });
     } else {
-      openLinkImportDrawer(ctx, { importer, allowReplace: true });
+      openLinkImportDrawer(ctx, { importer, allowReplace: true, defaultReplace });
     }
+  }
+
+  // ---------- 当前源歌单展示与单歌单秒切 ----------
+  function renderSources() {
+    clear(sourceSlot);
+    if (!ctx.ws.songs.length) return;
+    const sources = ctx.sourcesWithCounts ? ctx.sourcesWithCounts() : ctx.ws.sources || [];
+    if (!sources.length) return;
+
+    if (sources.length === 1) {
+      const only = sources[0];
+      sourceSlot.append(
+        h(
+          "div.source-bar",
+          h(
+            "div.source-single",
+            h("span.source-label", "当前歌单"),
+            h("span.source-name", only.name),
+            h("span.muted.source-count", `${ctx.ws.songs.length} 首`),
+          ),
+          h(
+            "div.source-actions",
+            h("button.link-btn", { type: "button", onclick: () => openSwitchOrMergeDrawer(true) }, "换一个"),
+            h("button.link-btn", { type: "button", onclick: () => openSwitchOrMergeDrawer(false) }, "+合并"),
+          ),
+        ),
+      );
+      return;
+    }
+
+    // 多歌单已合并：支持在「全部合并」与任意「单个源歌单」之间一键秒切
+    const pills = [
+      { id: "all", name: "全部合并", count: ctx.ws.songs.length },
+      ...sources.map((s) => ({ id: String(s.id), name: s.name, count: s.count ?? s.trackCount ?? 0 })),
+    ];
+    sourceSlot.append(
+      h(
+        "div.source-switcher",
+        h(
+          "div.source-switcher-head",
+          h("span.source-label", "查看范围（点歌单名可单独查看）"),
+          h(
+            "div.source-actions",
+            h("button.link-btn", { type: "button", onclick: () => openSwitchOrMergeDrawer(true) }, "换歌单"),
+            h("button.link-btn", { type: "button", onclick: () => openSwitchOrMergeDrawer(false) }, "+合并"),
+          ),
+        ),
+        h(
+          "div.source-chips",
+          { role: "tablist", "aria-label": "源歌单切换" },
+          pills.map((p) => {
+            const on = String(ctx.activeSourceId || "all") === String(p.id);
+            return h(
+              "button.source-chip",
+              {
+                type: "button",
+                role: "tab",
+                class: on ? "is-active" : "",
+                "aria-selected": String(on),
+                dataset: { source: p.id },
+                onclick: () => ctx.setActiveSource(p.id),
+              },
+              h("span.source-chip-name", p.name),
+              h("span.source-chip-count", String(p.count)),
+            );
+          }),
+        ),
+      ),
+    );
   }
 
   let heroState = null;
   function renderHero() {
     const has = ctx.ws.songs.length > 0;
+    if (!has && collapsed) setCollapsed(false);
     const stateKey = `${ctx.session ? "in" : "out"}:${has ? "list" : "empty"}`;
-    if (heroState === stateKey) return; // 避免进行中的操作被重绘
+    if (heroState === stateKey) return;
     heroState = stateKey;
     clear(hero);
     hero.hidden = has;
@@ -114,7 +240,7 @@ export function mountOrganize(ctx, root, { importer }) {
             h("h2.hero-title", "我的歌单"),
             h("button.link-btn", { type: "button", id: "home-refresh-playlists-btn", onclick: () => picker.reload() }, "刷新"),
           ),
-          h("p.hero-text", "勾选想整理的歌单，支持多选合并去重。"),
+          h("p.hero-text", "勾选 1 个单独整理，或勾选多个合并去重。"),
           picker.el,
         ),
         h(
@@ -186,21 +312,33 @@ export function mountOrganize(ctx, root, { importer }) {
     }
   }
 
+  function formatBucketsWithFallback(buckets) {
+    const fb = findFallbackBucket(buckets);
+    return (buckets || [])
+      .map((b) => {
+        const label = b.short_name || b.name;
+        return fb && fb.id === b.id ? `${label}（默认归类）` : label;
+      })
+      .join(" · ");
+  }
+
   function renderTemplate() {
     clear(templateSlot);
     if (!ctx.ws.songs.length) return;
     const tpl = ctx.template();
+    const fb = ctx.fallbackBucket ? ctx.fallbackBucket() : findFallbackBucket(tpl.buckets);
     const rec = ctx.items.length >= 5 ? ctx.E.engine.recommendTemplate(ctx.items) : null;
-    const recDiff = rec && rec.id !== ctx.templateId;
+    const recDiff = rec && !tpl.isCustom && rec.id !== ctx.templateId;
     const pendingAi = getPendingAiItems(ctx).length;
-    const bucketPreview = tpl.buckets.map((b) => b.short_name || b.name).join(" · ");
+    const bucketPreview = formatBucketsWithFallback(tpl.buckets);
     templateSlot.append(
       h(
         "div.template-hero-card",
         h(
           "div.template-hero-top",
-          h("span.template-hero-kicker", "分类模板"),
+          h("span.template-hero-kicker", tpl.isCustom ? "当前方案（自定义）" : "分类模板"),
           recDiff ? h("span.pill.pill-brand", "有更合适的推荐") : null,
+          fb ? h("span.pill", `默认归类：${fb.short_name || fb.name}`) : null,
         ),
         h("div.template-hero-name", tpl.name),
         h("div.template-hero-desc", bucketPreview),
@@ -209,7 +347,12 @@ export function mountOrganize(ctx, root, { importer }) {
           h(
             "button.btn.btn-small.btn-primary.btn-block",
             { type: "button", id: "change-template-btn", onclick: openTemplateDrawer },
-            "更换模板",
+            "换模板",
+          ),
+          h(
+            "button.btn.btn-small.btn-block",
+            { type: "button", id: "custom-buckets-btn", onclick: () => openBucketEditorDrawer(ctx) },
+            "自定义分类",
           ),
           h(
             "button.btn.btn-small.btn-block",
@@ -222,33 +365,115 @@ export function mountOrganize(ctx, root, { importer }) {
   }
 
   function openTemplateDrawer() {
-    const d = openDrawer({ title: "选择分类模板", tall: true });
+    const d = openDrawer({ title: "选择或自定义分类模板", tall: true });
     const rec = ctx.items.length >= 5 ? ctx.E.engine.recommendTemplate(ctx.items) : null;
     if (rec) {
-      d.body.append(h("div.notice.notice-info", h("strong", "系统推荐："), ctx.templates.find((t) => t.id === rec.id)?.name || rec.id, h("div", rec.reason)));
+      d.body.append(
+        h(
+          "div.notice.notice-info",
+          h("strong", "系统推荐："),
+          ctx.templates.find((t) => t.id === rec.id)?.name || rec.id,
+          h("div", rec.reason),
+        ),
+      );
     }
-    const cards = ctx.templates.map((t) => {
+
+    const customSaved = ctx.settings && ctx.settings.customBuckets;
+    const cards = [];
+
+    if (customSaved && Array.isArray(customSaved.buckets) && customSaved.buckets.length) {
+      const current = ctx.templateId === "custom";
+      const fb = findFallbackBucket(customSaved.buckets);
+      cards.push(
+        h(
+          "div.template-card.template-card-custom",
+          { class: current ? "is-current" : "" },
+          h(
+            "div.template-card-top",
+            h("span.template-card-name", customSaved.name || `自定义 ${customSaved.buckets.length} 分法`),
+            h("span.pill.pill-info", "自定义"),
+            current ? h("span.pill", "当前") : null,
+          ),
+          fb ? h("div.template-card-fb", `默认归类（兜底）：${fb.short_name || fb.name}`) : null,
+          h("div.template-card-buckets", formatBucketsWithFallback(customSaved.buckets)),
+          h(
+            "div.btn-row",
+            !current
+              ? h(
+                  "button.btn.btn-small.btn-primary.btn-block",
+                  {
+                    type: "button",
+                    onclick: async () => {
+                      await ctx.setTemplate("custom");
+                      toast(`已切换到「${customSaved.name || "自定义分类"}」`);
+                      d.close();
+                    },
+                  },
+                  "使用此自定义方案",
+                )
+              : null,
+            h(
+              "button.btn.btn-small.btn-block",
+              {
+                type: "button",
+                onclick: () => {
+                  d.close();
+                  openBucketEditorDrawer(ctx);
+                },
+              },
+              "编辑规则与兜底",
+            ),
+          ),
+        ),
+      );
+    }
+
+    for (const t of ctx.templates) {
       const current = t.id === ctx.templateId;
-      return h(
-        "button.template-card",
+      const fb = findFallbackBucket(t.buckets);
+      cards.push(
+        h(
+          "button.template-card",
+          {
+            type: "button",
+            class: current ? "is-current" : "",
+            "aria-pressed": current ? "true" : "false",
+            onclick: async () => {
+              if (!current) {
+                await ctx.setTemplate(t.id);
+                toast(`已切换到「${t.name}」`);
+              }
+              d.close();
+            },
+          },
+          h(
+            "div.template-card-top",
+            h("span.template-card-name", t.name),
+            rec && rec.id === t.id ? h("span.pill.pill-brand", "推荐") : null,
+            current ? h("span.pill", "当前") : null,
+          ),
+          h("div.template-card-sum", t.summary || ""),
+          fb ? h("div.template-card-fb", `默认归类（兜底）：${fb.short_name || fb.name}`) : null,
+          h("div.template-card-buckets", formatBucketsWithFallback(t.buckets)),
+        ),
+      );
+    }
+
+    d.body.append(h("div.stack", cards), h("p.hint", "切换模板不会丢掉你手动改过、已锁定的歌。不符合其他分类规则的歌会自动进入标有「默认归类」的歌单。"));
+    d.setFooter(
+      h(
+        "button.btn.btn-primary.btn-block",
         {
           type: "button",
-          class: current ? "is-current" : "",
-          "aria-pressed": current ? "true" : "false",
-          onclick: async () => {
-            if (!current) {
-              await ctx.setTemplate(t.id);
-              toast(`已切换到「${t.name}」`);
-            }
+          id: "drawer-open-custom-btn",
+          onclick: () => {
             d.close();
+            openBucketEditorDrawer(ctx);
           },
         },
-        h("div.template-card-top", h("span.template-card-name", t.name), rec && rec.id === t.id ? h("span.pill.pill-brand", "推荐") : null, current ? h("span.pill", "当前") : null),
-        h("div.template-card-sum", t.summary || ""),
-        h("div.template-card-buckets", t.buckets.map((b) => b.short_name || b.name).join(" · ")),
-      );
-    });
-    d.body.append(h("div.stack", cards), h("p.hint", "切换模板不会丢掉你手动改过、已锁定的歌。"));
+        "自定义当前分类与默认归类",
+      ),
+    );
   }
 
   function renderCapsules() {
@@ -256,17 +481,39 @@ export function mountOrganize(ctx, root, { importer }) {
     if (!ctx.ws.songs.length) return;
     const counts = new Map();
     for (const it of ctx.items) counts.set(it.bucket_id, (counts.get(it.bucket_id) || 0) + 1);
-    const defs = [{ id: "all", name: "全部", n: ctx.items.length }];
-    for (const b of ctx.buckets()) defs.push({ id: b.id, name: b.short_name || b.name, n: counts.get(b.id) || 0, color: b.color });
-    if (counts.get("unclassified")) defs.push({ id: "unclassified", name: "未分类", n: counts.get("unclassified") });
+    const fb = ctx.fallbackBucket ? ctx.fallbackBucket() : null;
+    const defs = [{ id: "all", name: "全部", n: ctx.items.length, isFb: false }];
+    for (const b of ctx.buckets()) {
+      defs.push({
+        id: b.id,
+        name: b.short_name || b.name,
+        n: counts.get(b.id) || 0,
+        color: b.color,
+        isFb: Boolean(fb && fb.id === b.id),
+      });
+    }
+    if (counts.get("unclassified")) defs.push({ id: "unclassified", name: "未分类", n: counts.get("unclassified"), isFb: false });
     if (!defs.some((d) => d.id === ctx.activeBucket)) ctx.activeBucket = "all";
     for (const d of defs) {
       const active = d.id === ctx.activeBucket;
       capsuleSlot.append(
         h(
           "button.capsule-hit",
-          { type: "button", role: "tab", "aria-selected": active ? "true" : "false", dataset: { bucket: d.id }, onclick: () => selectBucket(d.id) },
-          h("span.capsule", { class: active ? "is-active" : "" }, h("span.capsule-name", d.name), h("span.capsule-count", String(d.n))),
+          {
+            type: "button",
+            role: "tab",
+            "aria-selected": active ? "true" : "false",
+            dataset: { bucket: d.id },
+            title: d.isFb ? `${d.name}（默认归类：其余未命中歌曲归入此项）` : d.name,
+            onclick: () => selectBucket(d.id),
+          },
+          h(
+            "span.capsule",
+            { class: active ? "is-active" : "" },
+            h("span.capsule-name", d.name),
+            d.isFb ? h("span.capsule-fb-tag", "默认") : null,
+            h("span.capsule-count", String(d.n)),
+          ),
         ),
       );
     }
@@ -274,6 +521,8 @@ export function mountOrganize(ctx, root, { importer }) {
 
   function selectBucket(id) {
     ctx.activeBucket = id;
+    lastScrollTop = 0;
+    lockUntil = Date.now() + 260;
     renderCapsules();
     renderList();
   }
@@ -286,6 +535,7 @@ export function mountOrganize(ctx, root, { importer }) {
   function renderAll() {
     renderAccount();
     renderHero();
+    renderSources();
     renderProgress();
     renderTemplate();
     renderCapsules();
@@ -295,7 +545,7 @@ export function mountOrganize(ctx, root, { importer }) {
   ctx.bus.on("items", () => {
     renderAccount();
     renderHero();
-    // 列表本体保持滚动位置，只刷新数据
+    renderSources();
     const rows = ctx.activeBucket === "all" ? ctx.items : ctx.items.filter((it) => it.bucket_id === ctx.activeBucket);
     list.setItems(rows, { keepScroll: true });
     renderCapsules();
@@ -304,11 +554,21 @@ export function mountOrganize(ctx, root, { importer }) {
   });
   ctx.bus.on("import", () => {
     renderHero();
+    renderSources();
     renderProgress();
   });
   ctx.bus.on("template", () => {
     heroState = null;
+    setCollapsed(false);
     renderAll();
+  });
+  ctx.bus.on("source", () => {
+    lastScrollTop = 0;
+    renderSources();
+    renderTemplate();
+    renderProgress();
+    renderCapsules();
+    renderList();
   });
   ctx.bus.on("session", () => {
     renderAccount();

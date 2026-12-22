@@ -50,6 +50,20 @@ export function mountGenerate(ctx, root, { goTab }) {
     if (!selected) selected = new Set(list.filter((b) => b.count > 0).map((b) => b.id));
     const opt = options();
 
+    const activeSrc =
+      ctx.activeSourceId && ctx.activeSourceId !== "all" && (ctx.ws.sources || []).length > 1
+        ? (ctx.ws.sources || []).find((s) => String(s.id) === String(ctx.activeSourceId))
+        : null;
+
+    if (activeSrc) {
+      content.append(
+        h(
+          "div.notice.notice-info.gen-scope-notice",
+          `当前仅针对单歌单「${activeSrc.name}」（共 ${ctx.items.length} 首）生成分类歌单；如需合并全部已导入歌单，可在「整理」页切回「全部合并」。`,
+        ),
+      );
+    }
+
     content.append(
       h(
         "section.card",

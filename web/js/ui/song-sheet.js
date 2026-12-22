@@ -27,7 +27,7 @@ export function openSongSheet(ctx, itemId) {
   const clf = ctx.E.engine.createClassifier(ctx.bucketsConfig());
   const buckets = ctx.buckets();
   const bucketIds = buckets.map((b) => b.id);
-  const bucketLabel = (id) => ctx.bucketName(id);
+  const bucketLabel = (id) => (ctx.isFallbackBucket && ctx.isFallbackBucket(id) ? `${ctx.bucketName(id)}（默认归类）` : ctx.bucketName(id));
 
   const bucketSel = h(
     "select.field",

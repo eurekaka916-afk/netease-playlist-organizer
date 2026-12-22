@@ -5,11 +5,11 @@ import { createImportForm } from "./import-form.js";
 
 /**
  * 在指定容器内渲染用户的网易云歌单勾选列表。
- * 支持首页内联模式（footerSlot 为空）和抽屉模式（主按钮放到抽屉底部）。
+ * 支持首页内联模式（footerSlot 为空）和抽屉模式（主按钮放到抽屉底部，顶部支持「单独整理 / 合并」模式切换）。
  */
 export function createMyPlaylistsPicker(
   ctx,
-  { importer, allowReplace = false, defaultPickLiked = false, footerSlot = null, onDone } = {},
+  { importer, allowReplace = false, defaultReplace = true, defaultPickLiked = false, footerSlot = null, onDone } = {},
 ) {
   const root = h("div.my-playlists-picker");
   const body = h("div.my-playlists-body");
@@ -62,24 +62,80 @@ export function createMyPlaylistsPicker(
       if (liked) picked.add(liked.id);
     }
 
+    let replaceMode = allowReplace ? Boolean(defaultReplace) : false;
     const importBtn = h("button.btn.btn-block.btn-primary", { type: "button", id: "my-playlists-import-btn" }, "开始整理");
-    let replaceBox = null;
+    const modeHint = h("p.hint.mode-hint");
 
     const refreshBtnText = () => {
       importBtn.disabled = picked.size === 0;
       if (allowReplace) {
-        importBtn.textContent = picked.size ? `导入所选（${picked.size} 个，合并去重）` : "导入所选";
+        if (replaceMode) {
+          modeHint.textContent = "替换当前曲库，只整理下面勾选的歌单。";
+          importBtn.textContent = !picked.size
+            ? "请先勾选歌单"
+            : picked.size === 1
+              ? "切换整理该歌单"
+              : `单独整理这 ${picked.size} 个歌单（合并去重）`;
+        } else {
+          modeHint.textContent = "保留当前曲库，把新勾选的歌单合并进来并自动去重。";
+          importBtn.textContent = picked.size ? `合并到当前曲库（已选 ${picked.size} 个）` : "请先勾选要合并的歌单";
+        }
       } else {
         importBtn.textContent = picked.size ? `开始整理（已选 ${picked.size} 个）` : "请先勾选歌单";
       }
     };
+
+    if (allowReplace) {
+      const btnSwitch = h(
+        "button",
+        {
+          type: "button",
+          id: "mp-mode-replace",
+          class: replaceMode ? "is-on" : "",
+          "aria-pressed": String(replaceMode),
+          onclick: () => {
+            replaceMode = true;
+            btnSwitch.classList.add("is-on");
+            btnSwitch.setAttribute("aria-pressed", "true");
+            btnMerge.classList.remove("is-on");
+            btnMerge.setAttribute("aria-pressed", "false");
+            refreshBtnText();
+          },
+        },
+        "切换歌单（单独整理）",
+      );
+      const btnMerge = h(
+        "button",
+        {
+          type: "button",
+          id: "mp-mode-merge",
+          class: !replaceMode ? "is-on" : "",
+          "aria-pressed": String(!replaceMode),
+          onclick: () => {
+            replaceMode = false;
+            btnMerge.classList.add("is-on");
+            btnMerge.setAttribute("aria-pressed", "true");
+            btnSwitch.classList.remove("is-on");
+            btnSwitch.setAttribute("aria-pressed", "false");
+            refreshBtnText();
+          },
+        },
+        "合并到当前曲库",
+      );
+      body.append(
+        h("div.mode-switch-box", h("div.seg.seg-wide", { role: "group", "aria-label": "导入方式" }, btnSwitch, btnMerge), modeHint),
+      );
+    }
+
     refreshBtnText();
 
+    const curSourceIds = new Set((ctx.ws.sources || []).map((s) => String(s.id)));
     const listEl = h(
       "div.pick-list",
       { class: allowReplace ? "" : "pick-list-inline" },
       playlists.map((p) => {
         const isLiked = Number(p.specialType) === 5;
+        const inWorkspace = allowReplace && curSourceIds.has(String(p.id));
         const checked = picked.has(p.id);
         return h(
           "label.pick-row",
@@ -94,7 +150,11 @@ export function createMyPlaylistsPicker(
           }),
           h(
             "span.pick-main",
-            h("span.pick-name", p.name),
+            h(
+              "span.pick-name-row",
+              h("span.pick-name", p.name),
+              inWorkspace ? h("span.pill", "当前已导入") : null,
+            ),
             h("span.muted", `${p.trackCount ?? 0} 首${isLiked ? " · 红心歌单" : ""}`),
           ),
         );
@@ -102,11 +162,6 @@ export function createMyPlaylistsPicker(
     );
 
     body.append(listEl);
-
-    if (allowReplace) {
-      replaceBox = h("input", { type: "checkbox", id: "mp-replace" });
-      body.append(h("label.check-row", { for: "mp-replace" }, replaceBox, h("span", "清掉现有的，重新开始")));
-    }
 
     if (footerSlot) {
       footerSlot(importBtn);
@@ -119,9 +174,9 @@ export function createMyPlaylistsPicker(
       importBtn.disabled = true;
       importBtn.textContent = "正在读取歌曲……";
       try {
-        const res = await importer.addPlaylists([...picked], { replace: replaceBox ? replaceBox.checked : false });
+        const res = await importer.addPlaylists([...picked], { replace: replaceMode });
         if (res.errors.length) toast(`有 ${res.errors.length} 个没读到：${res.errors[0].message}`, { kind: "warn", ms: 4500 });
-        if (res.added || !res.errors.length) {
+        if (res.added || replaceMode || !res.errors.length) {
           importer.startEnrich();
           if (onDone) onDone(res);
         } else {
@@ -141,13 +196,14 @@ export function createMyPlaylistsPicker(
 /**
  * 以抽屉方式打开「粘贴歌单链接」副界面。
  */
-export function openLinkImportDrawer(ctx, { importer, allowReplace = false, onDone } = {}) {
-  const d = openDrawer({ title: "粘贴歌单链接导入", tall: true });
+export function openLinkImportDrawer(ctx, { importer, allowReplace = false, defaultReplace = true, onDone } = {}) {
+  const d = openDrawer({ title: allowReplace ? "粘贴链接切换或合并" : "粘贴歌单链接导入", tall: true });
   d.body.append(
     h("p.hint", "粘贴一个或多个网易云歌单链接，不用登录也能直接分类和筛选。"),
     createImportForm(ctx, {
       importer,
       allowReplace,
+      defaultReplace,
       onDone: (res) => {
         d.close();
         if (onDone) onDone(res);
@@ -168,13 +224,14 @@ export function openLinkImportDrawer(ctx, { importer, allowReplace = false, onDo
 }
 
 /**
- * 以抽屉方式打开「我的歌单」列表（底部带「粘贴歌单链接」次级入口）。
+ * 以抽屉方式打开「切换或合并歌单」列表（底部带「粘贴歌单链接」次级入口）。
  */
-export function openMyPlaylistsDrawer(ctx, { importer, allowReplace = true, onDone } = {}) {
-  const d = openDrawer({ title: "我的歌单", tall: true });
+export function openMyPlaylistsDrawer(ctx, { importer, allowReplace = true, defaultReplace = true, onDone } = {}) {
+  const d = openDrawer({ title: allowReplace ? "切换或合并歌单" : "我的歌单", tall: true });
   const picker = createMyPlaylistsPicker(ctx, {
     importer,
     allowReplace,
+    defaultReplace,
     defaultPickLiked: false,
     footerSlot: (btn) => d.setFooter(btn),
     onDone: (res) => {
@@ -184,7 +241,7 @@ export function openMyPlaylistsDrawer(ctx, { importer, allowReplace = true, onDo
   });
   const topBar = h(
     "div.picker-drawer-head",
-    h("span.muted", "可以多选，会合并成一份并去掉重复的歌。"),
+    h("span.muted", allowReplace ? "可单独切换某一个歌单，也可多选合并去重。" : "可以多选，会合并成一份并去掉重复的歌。"),
     h("button.link-btn", { type: "button", onclick: () => picker.reload() }, "刷新"),
   );
   const linkEntry = h(
@@ -196,7 +253,7 @@ export function openMyPlaylistsDrawer(ctx, { importer, allowReplace = true, onDo
         type: "button",
         onclick: () => {
           d.close();
-          openLinkImportDrawer(ctx, { importer, allowReplace, onDone });
+          openLinkImportDrawer(ctx, { importer, allowReplace, defaultReplace, onDone });
         },
       },
       "粘贴链接",

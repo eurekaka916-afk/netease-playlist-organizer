@@ -81,9 +81,12 @@ export function createImporter(ctx) {
     if (!fetched.length) return { added: 0, errors };
 
     if (replace) {
-      ctx.ws = { sources: [], songs: [], fromPlaylists: {}, dedupRemovedCount: 0, importStatus: "idle", updatedAt: 0 };
+      ctx.ws = { sources: [], songs: [], fromPlaylists: {}, sourceSongIds: {}, dedupRemovedCount: 0, importStatus: "idle", updatedAt: 0 };
       ctx.cls = {};
       await store.clear("classifications");
+    }
+    if (!ctx.ws.sourceSongIds || typeof ctx.ws.sourceSongIds !== "object") {
+      ctx.ws.sourceSongIds = {};
     }
     const known = new Set(ctx.ws.songs.map((s) => Number(s.id)));
     let added = 0;
@@ -91,8 +94,14 @@ export function createImporter(ctx) {
     for (const pl of fetched) {
       ctx.ws.sources = ctx.ws.sources.filter((s) => s.id !== pl.id);
       ctx.ws.sources.push({ id: pl.id, name: pl.name, trackCount: pl.songs.length, addedAt: Date.now() });
+      const plSongIds = [];
+      const seenInPl = new Set();
       for (const song of pl.songs) {
         const sid = Number(song.id);
+        if (!seenInPl.has(sid)) {
+          seenInPl.add(sid);
+          plSongIds.push(sid);
+        }
         const key = String(sid);
         const from = ctx.ws.fromPlaylists[key] || (ctx.ws.fromPlaylists[key] = []);
         const existedInOther = known.has(sid) && !from.includes(pl.name);
@@ -105,9 +114,13 @@ export function createImporter(ctx) {
         ctx.ws.songs.push(song);
         added += 1;
       }
+      ctx.ws.sourceSongIds[String(pl.id)] = plSongIds;
     }
     ctx.ws.dedupRemovedCount = dedupSkipped;
     ctx.ws.importStatus = "running";
+    // 切换或合并后重置回查看本次全量曲库，用户可在顶部随时点单个源歌单独立查看
+    ctx.activeSourceId = "all";
+    await ctx.setSetting("activeSourceId", "all");
     // 先用规则分类让界面立刻有结果，随后百科补全会持续修正
     const merged = E.engine.classifyAll(ctx.ws.songs, ctx.cls, ctx.wiki, ctx.bucketsConfig());
     const changed = Object.keys(merged).filter((k) => merged[k] !== ctx.cls[k]);

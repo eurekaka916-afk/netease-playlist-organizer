@@ -76,10 +76,15 @@ export function mountFilter(ctx, root) {
     filtered = filters.sortSongItems(matched, ctx.settings.sortKey || "recent", ctx.shuffleSeed);
     ctx.filteredItems = filtered;
     list.setItems(filtered, { keepScroll });
+    const activeSrc =
+      ctx.activeSourceId && ctx.activeSourceId !== "all" && (ctx.ws.sources || []).length > 1
+        ? (ctx.ws.sources || []).find((s) => String(s.id) === String(ctx.activeSourceId))
+        : null;
+    const prefix = activeSrc ? `「${activeSrc.name}」` : "";
     summary.textContent = ctx.items.length
       ? filtered.length === ctx.items.length
-        ? `共 ${filtered.length} 首`
-        : `共 ${filtered.length} 首，总计 ${ctx.items.length} 首`
+        ? `${prefix}共 ${filtered.length} 首`
+        : `${prefix}命中 ${filtered.length} / ${ctx.items.length} 首`
       : "还没有歌曲，先去「整理」导入歌单";
     renderCapsules();
     renderTags(describeFilter(ctx));
