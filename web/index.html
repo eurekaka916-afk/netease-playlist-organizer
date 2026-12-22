@@ -15,8 +15,17 @@
   <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
   <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
   <link rel="stylesheet" href="css/app.css">
+  <script>
+    if (location.protocol === "https:" && location.hostname !== "localhost" && location.hostname !== "127.0.0.1") {
+      (function(c,l,a,r,i,t,y){
+        c[a]=c[a]||function(){(c[a].q=c[a].q||[]).push(arguments)};
+        t=l.createElement(r);t.async=1;t.src="https://www.clarity.ms/tag/"+i;
+        y=l.getElementsByTagName(r)[0];y.parentNode.insertBefore(t,y);
+      })(window, document, "clarity", "script", "zx0bmeb8kh");
+    }
+  </script>
 </head>
-<body>
+<body data-clarity-mask="true">
   <div id="app">
     <div id="offline-banner" class="offline-banner" hidden>现在没有网络。已保存的歌单还能看，导入和写入需要联网。</div>
     <main id="panels">
