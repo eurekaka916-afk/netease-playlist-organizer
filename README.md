@@ -1,5 +1,14 @@
 # 网易云歌单自动整理工具
 
+<p>
+  <a href="https://linux.do" alt="LINUX DO">
+    <img src="https://img.shields.io/badge/LINUX-DO-FFB003.svg?logo=data:image/svg%2bxml;base64,DQo8c3ZnIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgd2lkdGg9IjEwMCIgaGVpZ2h0PSIxMDAiPjxwYXRoIGQ9Ik00Ni44Mi0uMDU1aDYuMjVxMjMuOTY5IDIuMDYyIDM4IDIxLjQyNmM1LjI1OCA3LjY3NiA4LjIxNSAxNi4xNTYgOC44NzUgMjUuNDV2Ni4yNXEtMi4wNjQgMjMuOTY4LTIxLjQzIDM4LTExLjUxMiA3Ljg4NS0yNS40NDUgOC44NzRoLTYuMjVxLTIzLjk3LTIuMDY0LTM4LjAwNC0yMS40M1EuOTcxIDY3LjA1Ni0uMDU0IDUzLjE4di02LjQ3M0MxLjM2MiAzMC43ODEgOC41MDMgMTguMTQ4IDIxLjM3IDguODE3IDI5LjA0NyAzLjU2MiAzNy41MjcuNjA0IDQ2LjgyMS0uMDU2IiBzdHlsZT0ic3Ryb2tlOm5vbmU7ZmlsbC1ydWxlOmV2ZW5vZGQ7ZmlsbDojZWNlY2VjO2ZpbGwtb3BhY2l0eToxIi8+PHBhdGggZD0iTTQ3LjI2NiAyLjk1N3EyMi41My0uNjUgMzcuNzc3IDE1LjczOGE0OS43IDQ5LjcgMCAwIDEgNi44NjcgMTAuMTU3cS00MS45NjQuMjIyLTgzLjkzIDAgOS43NS0xOC42MTYgMzAuMDI0LTI0LjM4N2E2MSA2MSAwIDAgMSA5LjI2Mi0xLjUwOCIgc3R5bGU9InN0cm9rZTpub25lO2ZpbGwtcnVsZTpldmVub2RkO2ZpbGw6IzE5MTkxOTtmaWxsLW9wYWNpdHk6MSIvPjxwYXRoIGQ9Ik03Ljk4IDcwLjkyNmMyNy45NzctLjAzNSA1NS45NTQgMCA4My45My4xMTNRODMuNDI2IDg3LjQ3MyA2Ni4xMyA5NC4wODZxLTE4LjgxIDYuNTQ0LTM2LjgzMi0xLjg5OC0xNC4yMDMtNy4wOS0yMS4zMTctMjEuMjYyIiBzdHlsZT0ic3Ryb2tlOm5vbmU7ZmlsbC1ydWxlOmV2ZW5vZGQ7ZmlsbDojZjlhZjAwO2ZpbGwtb3BhY2l0eToxIi8+PC9zdmc+" alt="LINUX DO" />
+  </a>
+  <a href="./LICENSE">
+    <img src="https://img.shields.io/badge/License-MIT-ec4141.svg" alt="MIT License" />
+  </a>
+</p>
+
 做这个小工具的契机很简单：我平时听歌习惯随手点个红心/喜欢，但从来不会去手动整理。时间一长，“我喜欢的音乐”和其他几个大歌单里攒了一两千首歌，什么语种、什么风格全混在一起。想按当时的情绪或场景找歌听特别麻烦，而且很多早期收藏的好歌慢慢就沉底放不到了。
 
 所以做了这个本地整理工具，目前先适配了网易云音乐，既可以直接当本地工具用，也可以当成 Agent Skill 装进自己的 AI 工具里。
@@ -98,6 +107,8 @@ git clone https://github.com/eurekaka916-afk/netease-playlist-organizer.git ~/.a
 装好后直接把你的网易云歌单链接（支持一次发多个）发给 AI，让它帮你分析歌单类型、启动本地页面整理就行。
 
 ### 方式四：手机在线版（网页）
+
+在线体验地址：https://eurekaka916-afk.github.io/netease-playlist-organizer/
 
 手机浏览器直接打开就能用，不用装软件，也不用开电脑，可以添加到手机桌面。首页扫码登录网易云后，就能直接勾选自己的歌单合并整理（不登录也可以粘贴公开歌单链接体验），支持切换 5 套分类模板、按二级曲风等维度胶囊筛选、查看听歌画像与歌单体检、抽沉底考古盲盒，并一键写回隐私歌单。
 
