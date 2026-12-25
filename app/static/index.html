@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>歌单整理助手 · 网易云音乐周边工具</title>
-  <link rel="stylesheet" href="/static/styles.css" />
+  <title>歌单整理助手 · 多平台音乐周边工具</title>
+  <link rel="stylesheet" href="/static/styles.css?v=2.4.1" />
 </head>
 <body>
   <!-- 顶部轻导航栏 -->
@@ -39,14 +39,14 @@
   <main class="page-shell">
     <!-- 首次空状态引导 -->
     <section id="onboardingCard" class="onboarding-box" style="display:none;">
-      <h1>导入你的网易云歌单</h1>
-      <p>支持整理红心歌单，也可以一次勾选或粘贴多个自建歌单合并去重，按喜欢的分类整理成隐私歌单。</p>
+      <h1>导入你的音乐歌单</h1>
+      <p>支持网易云音乐、QQ 音乐、酷狗音乐歌单混合粘贴与跨平台合并去重，按喜欢的分类整理并同步。</p>
       <div class="onboard-form">
-        <textarea id="onboardInput" rows="2" placeholder="粘贴 1 条或多条网易云歌单链接 / ID（一行一个）..."></textarea>
+        <textarea id="onboardInput" rows="2" placeholder="粘贴 1 条或多条歌单链接 / ID（支持网易云 / QQ 音乐 / 酷狗混合，一行一个）..."></textarea>
         <button class="btn btn-brand" id="onboardImportBtn" onclick="onboardImport()">解析并整理</button>
       </div>
       <div class="onboard-shortcuts">
-        <button class="btn btn-sm" onclick="openMergeModal('account')">从我的全部歌单勾选</button>
+        <button class="btn btn-sm" onclick="openMergeModal('account')">从已登录平台勾选歌单</button>
         <button class="btn btn-sm btn-soft" id="loadMyLikedBtn" onclick="loadMyLikedPlaylist()">一键导入「我喜欢的音乐」</button>
       </div>
     </section>
@@ -89,7 +89,7 @@
 
             <div class="rail-block">
               <div class="rail-cta-stack">
-                <button class="btn btn-brand" onclick="openSyncModal()">同步分类歌单到网易云</button>
+                <button class="btn btn-brand" onclick="openSyncModal()">同步分类歌单到音乐平台</button>
                 <button class="btn btn-sm" onclick="openSettingsModal('ai')">官方百科校准<span id="wikiRailPill" class="nav-badge" style="display:none;margin-left:4px;">0%</span></button>
                 <button class="btn btn-sm" onclick="openSettingsModal('ai')">AI / Agent 精分<span id="lowConfPill" class="nav-badge" style="display:none;margin-left:4px;">0</span></button>
               </div>
@@ -110,6 +110,12 @@
                 <button class="facet-btn" id="trig-genre" onclick="openFacetModal('genre')">曲风 <span class="f-val" id="val-genre">全部</span></button>
             <button class="facet-btn" id="trig-subgenre" onclick="openFacetModal('subgenre')">细分 <span class="f-val" id="val-subgenre">全部</span></button>
                 <button class="facet-btn" id="trig-tag" onclick="openFacetModal('tag')">场景 <span class="f-val" id="val-tag">全部</span></button>
+                <select class="compact-select" id="platformSelect" onchange="onPlatformFilterChange()" aria-label="来源平台筛选">
+                  <option value="all">全部平台</option>
+                  <option value="netease">网易云</option>
+                  <option value="qq">QQ音乐</option>
+                  <option value="kugou">酷狗音乐</option>
+                </select>
                 <select class="compact-select" id="playableSelect" onchange="onSimpleFilterChange()" aria-label="播放状态筛选">
                   <option value="all">全部状态</option>
                   <option value="playable">仅可播放</option>
@@ -269,6 +275,11 @@
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <button class="btn btn-sm" id="scanPrivBtn" onclick="scanPrivileges()">扫描最新版权状态</button>
             <button class="btn btn-sm" onclick="copyGreyText()">复制灰歌名单</button>
+            <select class="compact-select" id="greyTargetPlatform" style="height:30px;" aria-label="灰歌同步目标平台">
+              <option value="netease">同步到网易云</option>
+              <option value="qq">同步到 QQ 音乐</option>
+              <option value="kugou">同步到酷狗</option>
+            </select>
             <input type="text" id="greyPlaylistName" value="灰歌待复活" style="width:136px;height:30px;padding:0 10px;border:1px solid var(--border-strong);border-radius:8px;font-size:13px;" />
             <button class="btn btn-sm btn-brand" id="syncGreyBtn" onclick="syncGreyPlaylist()">单独建「灰歌待复活」歌单</button>
           </div>
@@ -333,7 +344,13 @@
           <div class="list-panel">
             <div class="section-card-head">
               <h3>我的智能歌单</h3>
-              <div style="display:flex;gap:8px;">
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                <select class="compact-select" id="smartSyncPlatformSelect" style="height:26px;font-size:12px;padding:0 8px;" aria-label="智能歌单同步目标平台">
+                  <option value="">按各自保存平台</option>
+                  <option value="netease">统一到网易云</option>
+                  <option value="qq">统一到 QQ 音乐</option>
+                  <option value="kugou">统一到酷狗音乐</option>
+                </select>
                 <button class="btn btn-xs" onclick="switchView('library')">去曲库筛选创建</button>
                 <button class="btn btn-xs btn-brand" id="syncAllSmartBtn" onclick="syncAllSmartPlaylists()">全部同步</button>
               </div>
@@ -346,9 +363,14 @@
           <div class="list-panel">
             <div class="section-card-head">
               <h3>已导入歌单记录</h3>
-              <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                <button class="btn btn-xs" onclick="openMergeModal('account')">勾选合并歌单</button>
-                <button class="btn btn-xs btn-soft" id="loadAllOwnedBtn" onclick="loadAllOwnedPlaylists()">一键整理全部自建歌单</button>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                <button class="btn btn-xs" onclick="openMergeModal('account')">跨平台勾选合并</button>
+                <select class="compact-select" id="ownedPlatformSelect" style="height:26px;font-size:12px;padding:0 8px;" aria-label="一键整理平台选择">
+                  <option value="netease">网易云账号</option>
+                  <option value="qq">QQ 音乐账号</option>
+                  <option value="kugou">酷狗账号</option>
+                </select>
+                <button class="btn btn-xs btn-soft" id="loadAllOwnedBtn" onclick="loadAllOwnedPlaylists()">一键整理该平台自建歌单</button>
               </div>
             </div>
             <div id="localPlaylistsBody">
@@ -401,39 +423,46 @@
     </div>
   </div>
 
-  <!-- 切换 / 合并多个歌单弹窗 -->
+  <!-- 切换 / 跨平台合并多个歌单弹窗 -->
   <div class="modal-backdrop" id="mergeModal" onclick="if(event.target===this) closeModal('mergeModal')">
     <div class="modal-box wide">
       <div class="modal-head">
-        <h3>切换或合并网易云歌单</h3>
+        <h3>切换或跨平台合并歌单</h3>
         <button class="close-btn" onclick="closeModal('mergeModal')">×</button>
       </div>
       <div class="modal-body">
-        <div class="seg-tabs" style="margin-bottom:14px;">
-          <button class="seg-btn active" id="mergeTabAccountBtn" onclick="switchMergeTab('account')">我的账号歌单</button>
-          <button class="seg-btn" id="mergeTabLinksBtn" onclick="switchMergeTab('links')">粘贴链接 / ID</button>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px;">
+          <div class="seg-tabs">
+            <button class="seg-btn active" id="mergeTabAccountBtn" onclick="switchMergeTab('account')">我的账号歌单</button>
+            <button class="seg-btn" id="mergeTabLinksBtn" onclick="switchMergeTab('links')">粘贴混合链接 / ID</button>
+          </div>
+          <div class="seg-tabs" id="mergePlatTabs">
+            <button class="seg-btn active" id="mergePlatBtn_netease" onclick="switchMergePlatform('netease')">网易云</button>
+            <button class="seg-btn" id="mergePlatBtn_qq" onclick="switchMergePlatform('qq')">QQ 音乐</button>
+            <button class="seg-btn" id="mergePlatBtn_kugou" onclick="switchMergePlatform('kugou')">酷狗</button>
+          </div>
         </div>
 
         <div id="mergeTabAccount">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
-            <input type="text" id="accPlSearch" placeholder="按歌单名搜索..." oninput="renderAccountPlaylistsList()" style="flex:1;min-width:160px;height:32px;padding:0 10px;border:1px solid var(--border-strong);border-radius:8px;font-size:13px;" />
+            <input type="text" id="accPlSearch" placeholder="按歌单名搜索（切换上方平台标签可跨平台混选）..." oninput="renderAccountPlaylistsList()" style="flex:1;min-width:160px;height:32px;padding:0 10px;border:1px solid var(--border-strong);border-radius:8px;font-size:13px;" />
             <label style="display:inline-flex;align-items:center;gap:5px;font-size:12.5px;cursor:pointer;">
               <input type="checkbox" id="includeSubscribedCb" onchange="loadAccountPlaylists()" /> 包含收藏歌单
             </label>
-            <button class="btn btn-xs" onclick="selectAllSourcePlaylists()">全选自建源歌单</button>
-            <button class="btn btn-xs btn-ghost" onclick="toggleAllAccountPlaylists(false)">清空</button>
+            <button class="btn btn-xs" onclick="selectAllSourcePlaylists()">全选本平台自建歌单</button>
+            <button class="btn btn-xs btn-ghost" onclick="toggleAllAccountPlaylists(false)">清空已选</button>
           </div>
           <div id="accountPlaylistsWrap" style="max-height:310px;overflow-y:auto;border:1px solid var(--border);border-radius:10px;"></div>
-          <div style="margin-top:8px;display:flex;justify-content:space-between;align-items:center;font-size:12.5px;color:var(--ink-muted);">
+          <div style="margin-top:8px;display:flex;justify-content:space-between;align-items:center;font-size:12.5px;color:var(--ink-muted);gap:8px;flex-wrap:wrap;">
             <span id="selectedPlSummary">已选 0 个歌单</span>
-            <input type="text" id="mergeCustomName" placeholder="自定义合并名称（选填）" style="width:200px;height:29px;padding:0 9px;border:1px solid var(--border);border-radius:7px;font-size:12.5px;" />
+            <input type="text" id="mergeCustomName" placeholder="自定义合并工作区名称（选填）" style="width:220px;height:29px;padding:0 9px;border:1px solid var(--border);border-radius:7px;font-size:12.5px;" />
           </div>
         </div>
 
         <div id="mergeTabLinks" style="display:none;">
           <div class="field">
-            <label>粘贴 1 条或多条歌单分享链接 / ID（一行一个，支持 163cn.tv 短链，自动合并去重）</label>
-            <textarea id="mergeLinksInput" rows="5" placeholder="https://music.163.com/playlist?id=..."></textarea>
+            <label>支持网易云音乐、QQ 音乐、酷狗音乐歌单分享链接混合粘贴（一行一个，自动识别平台并跨平台合并去重）</label>
+            <textarea id="mergeLinksInput" rows="5" placeholder="https://music.163.com/playlist?id=...&#10;https://y.qq.com/n/ryqq/playlist/...&#10;https://t1.kugou.com/..."></textarea>
           </div>
         </div>
 
@@ -448,20 +477,21 @@
     </div>
   </div>
 
-  <!-- 同步分类歌单弹窗（支持 复制增量 / 移动对齐 + 展开曲目 Diff + 改名 + 歌手打散） -->
+  <!-- 同步分类歌单弹窗（支持三平台同步 + 复制增量 / 移动对齐 + 展开曲目 Diff + 文字导入兜底） -->
   <div class="modal-backdrop" id="syncModal">
     <div class="modal-box wide">
       <div class="modal-head">
-        <h3>同步分类歌单到网易云</h3>
+        <h3 id="syncModalTitle">同步分类歌单</h3>
         <button class="close-btn" onclick="closeSyncModal()">×</button>
       </div>
       <div class="modal-body" id="syncModalBody">正在读取歌单并计算差异...</div>
-      <div class="modal-foot" style="justify-content:space-between;">
+      <div class="modal-foot" style="justify-content:space-between;flex-wrap:wrap;">
         <label id="syncSelectAllWrap" style="display:none;align-items:center;gap:6px;font-size:13px;cursor:pointer;">
           <input type="checkbox" id="syncSelectAllCb" checked onchange="toggleSyncSelectAll(this.checked)" />
           <span id="syncSelectAllLabel">全选</span>
         </label>
-        <div style="display:flex;gap:8px;margin-left:auto;">
+        <div style="display:flex;gap:8px;margin-left:auto;flex-wrap:wrap;">
+          <button class="btn btn-sm" onclick="copySelectedBucketsTextForImport()">复制歌单文本（去 App 文字导入）</button>
           <button class="btn btn-sm" onclick="closeSyncModal()">关闭</button>
           <button class="btn btn-sm btn-brand" id="confirmSyncBtn" onclick="executeSync()" disabled>开始同步</button>
         </div>
@@ -502,11 +532,19 @@
   <div class="modal-backdrop" id="customSyncModal" onclick="if(event.target===this) closeModal('customSyncModal')">
     <div class="modal-box narrow">
       <div class="modal-head">
-        <h3>同步筛选结果到网易云</h3>
+        <h3>同步筛选结果到音乐平台</h3>
         <button class="close-btn" onclick="closeModal('customSyncModal')">×</button>
       </div>
       <div class="modal-body">
         <p id="customSyncSummary" style="margin:0 0 14px;font-size:13px;color:var(--ink-secondary);"></p>
+        <div class="field">
+          <label>同步到平台</label>
+          <select id="customTargetPlatform">
+            <option value="netease">网易云音乐</option>
+            <option value="qq">QQ 音乐</option>
+            <option value="kugou">酷狗音乐</option>
+          </select>
+        </div>
         <div class="field">
           <label>同步方式</label>
           <select id="customSyncMode" onchange="onCustomModeChange()">
@@ -531,9 +569,12 @@
           <input type="checkbox" id="customPrivacyCheck" checked /> 设为隐私歌单（仅自己可见）
         </label>
       </div>
-      <div class="modal-foot">
-        <button class="btn btn-sm" onclick="closeModal('customSyncModal')">取消</button>
-        <button class="btn btn-sm btn-brand" id="doCustomSyncBtn" onclick="executeCustomSync()">确认同步</button>
+      <div class="modal-foot" style="justify-content:space-between;flex-wrap:wrap;">
+        <button class="btn btn-sm" onclick="copyFilteredText()">复制歌单文本（去 App 文字导入）</button>
+        <div style="display:flex;gap:8px;">
+          <button class="btn btn-sm" onclick="closeModal('customSyncModal')">取消</button>
+          <button class="btn btn-sm btn-brand" id="doCustomSyncBtn" onclick="executeCustomSync()">确认同步</button>
+        </div>
       </div>
     </div>
   </div>
@@ -549,6 +590,14 @@
         <div class="field">
           <label>智能歌单名称</label>
           <input type="text" id="smartNameInput" placeholder="例如：深夜粤语慢歌" />
+        </div>
+        <div class="field">
+          <label>默认同步目标平台</label>
+          <select id="smartTargetPlatform">
+            <option value="netease">网易云音乐</option>
+            <option value="qq">QQ 音乐</option>
+            <option value="kugou">酷狗音乐</option>
+          </select>
         </div>
         <div class="field">
           <label>每次同步曲目上限（留空表示不限制）</label>
@@ -574,14 +623,22 @@
     </div>
   </div>
 
-  <!-- 登录弹窗（扫码 / 浏览器插件一键登 / Cookie） -->
+  <!-- 多平台登录弹窗（网易云音乐 / QQ 音乐 / 酷狗音乐） -->
   <div class="modal-backdrop" id="qrModal">
     <div class="modal-box narrow">
       <div class="modal-head">
-        <h3>登录网易云音乐</h3>
+        <h3 id="loginModalTitle">连接音乐平台账号</h3>
         <button class="close-btn" onclick="closeQrModal()">×</button>
       </div>
       <div class="modal-body">
+        <div class="seg-tabs" style="width:100%;margin-bottom:12px;">
+          <button class="seg-btn active" style="flex:1;" id="loginPlatBtn_netease" onclick="switchLoginPlatform('netease')">网易云音乐</button>
+          <button class="seg-btn" style="flex:1;" id="loginPlatBtn_qq" onclick="switchLoginPlatform('qq')">QQ 音乐</button>
+          <button class="seg-btn" style="flex:1;" id="loginPlatBtn_kugou" onclick="switchLoginPlatform('kugou')">酷狗音乐</button>
+        </div>
+
+        <div id="loginCurrentAccountBar" class="login-connected-bar" style="display:none;"></div>
+
         <div class="seg-tabs" style="width:100%;margin-bottom:14px;">
           <button class="seg-btn active" style="flex:1;" id="tabQrBtn" onclick="switchLoginTab('qr')">手机扫码</button>
           <button class="seg-btn" style="flex:1;" id="tabExtBtn" onclick="switchLoginTab('ext')">插件一键登</button>
@@ -589,27 +646,33 @@
         </div>
 
         <div id="loginTabQr" style="text-align:center;">
+          <div id="qqQrSubToggle" style="display:none;margin-bottom:8px;">
+            <div class="seg-tabs">
+              <button class="seg-btn active" id="qqQrTypeBtn_qq" onclick="switchQqQrType('qq')">QQ 扫码</button>
+              <button class="seg-btn" id="qqQrTypeBtn_wx" onclick="switchQqQrType('wx')">微信扫码</button>
+            </div>
+          </div>
           <div class="qr-wrap" id="qrSvgWrap">生成二维码中...</div>
-          <div id="qrStatusText" style="font-weight:600;font-size:14px;margin-top:8px;">打开手机网易云 App 扫一扫</div>
-          <p style="margin:6px 0 0;font-size:12px;color:var(--ink-muted);">若遇到 8821 风控，可切换「插件一键登」免 F12 同步登录态</p>
+          <div id="qrStatusText" style="font-weight:600;font-size:14px;margin-top:8px;">打开手机 App 扫一扫</div>
+          <p id="qrSubHint" style="margin:6px 0 0;font-size:12px;color:var(--ink-muted);">若扫码受限，可切换「插件一键登」免 F12 同步浏览器登录态</p>
         </div>
 
         <div id="loginTabExt" style="display:none;font-size:13px;color:var(--ink-secondary);line-height:1.7;">
           <div style="padding:12px 14px;border-radius:10px;background-color:var(--brand-soft);border:1px solid var(--brand-border);color:var(--brand-ink);margin-bottom:12px;">
-            推荐方式：免手动抓包，一键读取已登录网页态
+            推荐方式：免手动抓包，一键同步网易云 / QQ 音乐 / 酷狗网页登录态
           </div>
           <ol style="margin:0;padding-left:18px;">
             <li>打开 Chrome / Edge 扩展管理页，开启「开发者模式」。</li>
             <li>点击「加载已解压的扩展程序」，选择本工具目录下的 <code>extension</code> 文件夹。</li>
-            <li>在浏览器登录 <a href="https://music.163.com" target="_blank" rel="noopener" style="color:var(--brand);">music.163.com</a> 后，点一下插件图标即可自动回传登录态。</li>
+            <li id="extStepSiteHint">在浏览器登录对应音乐官网后，点一下插件图标即可自动回传登录态。</li>
           </ol>
           <button class="btn btn-sm" style="margin-top:14px;width:100%;" onclick="checkLoginRefreshed()">我已点完插件，刷新状态</button>
         </div>
 
         <div id="loginTabCookie" style="display:none;">
           <div class="field">
-            <label>粘贴 <code>MUSIC_U</code> 值或完整 Cookie（仅存本地，不上传）</label>
-            <textarea id="cookieInput" rows="3" placeholder="直接粘贴 MUSIC_U 的值或整段 Cookie"></textarea>
+            <label id="cookieFieldLabel">粘贴登录凭证或完整 Cookie（仅存本地，不上传）</label>
+            <textarea id="cookieInput" rows="3" placeholder="粘贴对应平台的登录 Cookie 或凭证"></textarea>
           </div>
           <button class="btn btn-brand" id="doCookieLoginBtn" style="width:100%;" onclick="submitCookieLogin()">验证并保存登录</button>
         </div>
@@ -764,6 +827,6 @@
   </div>
 
   <div class="toast" id="toast"></div>
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=2.4.1"></script>
 </body>
 </html>

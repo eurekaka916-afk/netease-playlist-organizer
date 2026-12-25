@@ -1860,9 +1860,109 @@ table.song-table tbody tr.selected td {
   justify-content: center;
 }
 
-.qr-wrap svg {
+.qr-wrap svg,
+.qr-wrap img {
   width: 100%;
   height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+/* 多平台顶部账号徽章与来源平台胶囊 */
+.account-badges-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.plat-acc-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 29px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background-color: var(--surface-subtle);
+  color: var(--ink);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.plat-acc-chip:hover {
+  border-color: var(--brand-border);
+  background-color: var(--brand-soft);
+}
+
+.plat-acc-chip .plat-tag {
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.plat-acc-chip.is-ne .plat-tag {
+  color: #c93131;
+}
+
+.plat-acc-chip.is-qq .plat-tag {
+  color: #13794b;
+}
+
+.plat-acc-chip.is-kg .plat-tag {
+  color: #2558b8;
+}
+
+.plat-acc-chip .acc-nick {
+  max-width: 84px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.badge-plat {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  vertical-align: middle;
+  border: 1px solid transparent;
+}
+
+.badge-plat-ne {
+  background-color: #fff2f2;
+  color: #c43232;
+}
+
+.badge-plat-qq {
+  background-color: #eaf8f0;
+  color: #13794b;
+}
+
+.badge-plat-kg {
+  background-color: #edf4ff;
+  color: #2457b8;
+}
+
+.badge-plat-multi {
+  background-color: #f4f1ff;
+  color: #5b3cc4;
+  border-color: #dfd8fa;
+}
+
+.login-connected-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  border-radius: var(--radius-sm);
+  background-color: var(--ok-bg);
+  color: var(--ok-ink);
+  font-size: 12.5px;
 }
 
 .bucket-editor-row {

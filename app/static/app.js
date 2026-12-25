@@ -43,6 +43,44 @@ const MOOD_CLASS = {
 
 const SOFT_PALETTE = ['#ec4141', '#e68a3e', '#2ea873', '#3b82f6', '#8b6ce8', '#d96b94', '#1f9fa8', '#788396'];
 
+const PLAT_ORDER = ['netease', 'qq', 'kugou'];
+const PLAT_META = {
+  netease: {
+    name: '网易云音乐',
+    short: '网易云',
+    pill: '云',
+    compact: '云',
+    cls: 'ne',
+    site: 'https://music.163.com',
+    qrAppHint: '打开手机网易云音乐 App 扫一扫',
+    cookieLabel: '粘贴 MUSIC_U 值或完整 Cookie（仅存本地，不上传）',
+    cookiePlaceholder: '直接粘贴 music.163.com 下的 MUSIC_U 值或整段 Cookie',
+  },
+  qq: {
+    name: 'QQ 音乐',
+    short: 'Q音',
+    pill: 'Q音',
+    compact: 'Q',
+    cls: 'qq',
+    site: 'https://y.qq.com',
+    qrAppHint: '打开手机 QQ 扫一扫授权登录 QQ 音乐',
+    wxAppHint: '打开手机微信扫一扫授权登录 QQ 音乐',
+    cookieLabel: '粘贴 QQ 音乐网页版 Cookie（需含 uin/wxuin 与 qm_keyst/qqmusic_key）',
+    cookiePlaceholder: '在浏览器登录 y.qq.com 后粘贴完整 Cookie 字符串',
+  },
+  kugou: {
+    name: '酷狗音乐',
+    short: '酷狗',
+    pill: '酷狗',
+    compact: '酷',
+    cls: 'kg',
+    site: 'https://www.kugou.com',
+    qrAppHint: '打开手机酷狗音乐 App 扫一扫',
+    cookieLabel: '粘贴酷狗凭证（userid=...; token=... 或完整 Cookie）',
+    cookiePlaceholder: '粘贴 userid=xxx; token=yyy 或 www.kugou.com 下的 Cookie',
+  },
+};
+
 const state = {
   view: 'library',
   overview: null,
@@ -59,9 +97,16 @@ const state = {
   drawerOutchainUrl: '',
   editorBuckets: [],
   accountPlaylists: [],
+  accountPlaylistsByPlatform: { netease: [], qq: [], kugou: [] },
+  selectedMergePlaylists: new Map(),
   mergeTab: 'account',
+  mergePlatform: 'netease',
+  loginPlatform: 'netease',
+  loginTab: 'qr',
+  qqQrType: 'qq',
   settingsTab: 'buckets',
   agentMode: 'local',
+  syncPlatform: 'netease',
   syncMode: 'copy',
   syncSort: 'recent',
   syncPrivacy: true,
@@ -71,8 +116,12 @@ const state = {
   healthTab: 'grey',
   analyticsData: null,
   archItems: [],
+  archTargetPlatform: 'netease',
   smartList: [],
   qrTimer: null,
+  qrSeq: 0,
+  qrPollingActive: false,
+  returnToMergeAfterLogin: false,
   syncTimer: null,
   wikiTimer: null,
 };
@@ -97,7 +146,62 @@ function createEmptyFilters() {
     playable: 'all',
     artist: '',
     source_playlist: '',
+    source_platform: 'all',
   };
+}
+
+function getPlatformAccounts() {
+  const ov = state.overview || {};
+  if (ov.accounts && typeof ov.accounts === 'object') {
+    return ov.accounts;
+  }
+  return {
+    netease: ov.account || { logged_in: false },
+    qq: { logged_in: false },
+    kugou: { logged_in: false },
+  };
+}
+
+function isPlatformLoggedIn(plat) {
+  const accs = getPlatformAccounts();
+  return !!(accs[plat] && accs[plat].logged_in);
+}
+
+function getPreferredLoggedInPlatform(preferred = 'netease') {
+  if (preferred && isPlatformLoggedIn(preferred)) return preferred;
+  for (const p of PLAT_ORDER) {
+    if (isPlatformLoggedIn(p)) return p;
+  }
+  return preferred || 'netease';
+}
+
+function coerceSongIdForApi(rawId) {
+  const s = String(rawId ?? '').trim();
+  return /^\d+$/.test(s) ? Number(s) : s;
+}
+
+function findSongInClientState(songId) {
+  const target = String(songId ?? '');
+  return state.currentItems.find((x) => String(x.id) === target)
+    || state.archItems.find((x) => String(x.id) === target)
+    || (state.healthData && (state.healthData.grey_songs || []).find((x) => String(x.id) === target))
+    || (state.healthData && (state.healthData.vip_songs || []).find((x) => String(x.id) === target))
+    || null;
+}
+
+function renderPlatformBadge(song) {
+  const rawPlats = Array.isArray(song?.platforms) && song.platforms.length
+    ? song.platforms
+    : [song?.platform || 'netease'];
+  const uniq = [...new Set(rawPlats.filter((p) => PLAT_META[p]))];
+  if (!uniq.length) return '';
+  if (uniq.length === 1) {
+    const m = PLAT_META[uniq[0]];
+    return `<span class="badge-plat badge-plat-${m.cls}" title="来源平台：${escapeHtml(m.name)}">${escapeHtml(m.pill)}</span>`;
+  }
+  const shortCombo = uniq.map((p) => PLAT_META[p].compact).join('+');
+  const fullNames = uniq.map((p) => PLAT_META[p].name).join(' + ');
+  return `<span class="badge-plat badge-plat-multi" title="跨平台合并曲目：${escapeHtml(fullNames)}">${escapeHtml(shortCombo)}</span>`;
 }
 
 function escapeHtml(str) {
@@ -173,21 +277,36 @@ async function loadOverview() {
   document.getElementById('onboardingCard').style.display = hasPl ? 'none' : 'block';
   document.getElementById('appBody').style.display = hasPl ? 'block' : 'none';
 
-  // 账号区域
+  // 多平台账号徽章区域
   const accArea = document.getElementById('accountArea');
-  if (data.account && data.account.logged_in) {
-    const avatarHtml = data.account.avatar_url
-      ? `<img src="${escapeHtml(data.account.avatar_url)}" alt="" />`
+  const accounts = getPlatformAccounts();
+  const connectedPlats = PLAT_ORDER.filter((p) => accounts[p] && accounts[p].logged_in);
+  if (connectedPlats.length > 0) {
+    const chipsHtml = connectedPlats.map((p) => {
+      const m = PLAT_META[p];
+      const nick = accounts[p].nickname || '已登录';
+      return `<button class="plat-acc-chip is-${m.cls}" onclick="openQrModal('${p}')" title="管理 ${escapeHtml(m.name)} 账号">
+        <span class="plat-tag">${escapeHtml(m.short)}:</span>
+        <span class="acc-nick">${escapeHtml(nick)}</span>
+      </button>`;
+    }).join('');
+    const addMoreBtn = connectedPlats.length < PLAT_ORDER.length
+      ? `<button class="btn btn-xs" onclick="openQrModal()" title="连接更多音乐平台">+ 平台</button>`
       : '';
-    accArea.innerHTML = `
-      <div class="account-chip">
-        ${avatarHtml}
-        <span class="acc-name">${escapeHtml(data.account.nickname || '已登录')}</span>
-        <button class="acc-logout" onclick="logoutNetease()">退出</button>
-      </div>`;
+    accArea.innerHTML = `<div class="account-badges-wrap">${chipsHtml}${addMoreBtn}</div>`;
   } else {
-    accArea.innerHTML = `<button class="btn btn-sm" onclick="openQrModal()">登录网易云</button>`;
+    accArea.innerHTML = `<button class="btn btn-sm" onclick="openQrModal('netease')">连接音乐账号</button>`;
   }
+
+  // 自动将页面目标平台下拉对齐到已登录平台
+  const prefPlat = getPreferredLoggedInPlatform(state.syncPlatform);
+  state.syncPlatform = prefPlat;
+  ['greyTargetPlatform', 'ownedPlatformSelect', 'customTargetPlatform', 'smartTargetPlatform'].forEach((selId) => {
+    const el = document.getElementById(selId);
+    if (el && !isPlatformLoggedIn(el.value) && isPlatformLoggedIn(prefPlat)) {
+      el.value = prefPlat;
+    }
+  });
 
   // 体检角标
   const h = data.health || {};
@@ -357,6 +476,7 @@ function buildSongQueryParams(extra = {}) {
   if (f.playable && f.playable !== 'all') params.set('playable', f.playable);
   if (f.artist) params.set('artist', f.artist);
   if (f.source_playlist) params.set('source_playlist', f.source_playlist);
+  if (f.source_platform && f.source_platform !== 'all') params.set('source_platform', f.source_platform);
   if (q) params.set('q', q);
   params.set('sort', sort);
   Object.entries(extra).forEach(([k, v]) => params.set(k, String(v)));
@@ -382,6 +502,7 @@ function buildFilterPayloadObject() {
     playable: f.playable || 'all',
     artist: f.artist || '',
     source_playlist: f.source_playlist || '',
+    source_platform: (f.source_platform && f.source_platform !== 'all') ? f.source_platform : null,
     q: (document.getElementById('searchInput')?.value || '').trim(),
   };
 }
@@ -389,6 +510,11 @@ function buildFilterPayloadObject() {
 function debouncedSearch() {
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => loadSongs(1), 220);
+}
+
+function onPlatformFilterChange() {
+  state.filters.source_platform = document.getElementById('platformSelect')?.value || 'all';
+  loadSongs(1);
 }
 
 function onSimpleFilterChange() {
@@ -433,6 +559,8 @@ function resetAllFilters() {
 
 function syncSimpleFilterControls() {
   document.getElementById('playableSelect').value = state.filters.playable || 'all';
+  const platEl = document.getElementById('platformSelect');
+  if (platEl) platEl.value = state.filters.source_platform || 'all';
   const decEl = document.getElementById('decadeSelect');
   if (state.filters.year_min && state.filters.year_max) {
     const val = `${state.filters.year_min}-${state.filters.year_max}`;
@@ -475,6 +603,10 @@ function renderFilterSummary() {
       chips.push({ label: `排除 ${v}`, exclude: true, rm: `removeChipVal('${meta.excKey}','${escapeJs(v)}')` });
     });
   });
+  if (f.source_platform && f.source_platform !== 'all') {
+    const pm = PLAT_META[f.source_platform];
+    chips.push({ label: `平台：${pm ? pm.name : f.source_platform}`, exclude: false, rm: `clearChip('source_platform')` });
+  }
   if (f.playable && f.playable !== 'all') {
     const map = { playable: '仅可播放', unavailable: '变灰无版权', vip: 'VIP 曲目' };
     chips.push({ label: map[f.playable] || f.playable, exclude: false, rm: `clearChip('playable')` });
@@ -510,6 +642,9 @@ function clearChip(kind) {
   if (kind === 'bucket') {
     state.filters.bucket = 'all';
     renderBucketRail();
+  } else if (kind === 'source_platform') {
+    state.filters.source_platform = 'all';
+    syncSimpleFilterControls();
   } else if (kind === 'playable') {
     state.filters.playable = 'all';
     syncSimpleFilterControls();
@@ -623,11 +758,13 @@ async function loadSongs(page = 1) {
   }
 
   tbody.innerHTML = state.currentItems.map((s) => {
-    const checked = state.selectedIds.has(s.id);
+    const sidStr = String(s.id);
+    const sidJs = escapeJs(sidStr);
+    const checked = state.selectedIds.has(sidStr);
     const opts = buckets.map((b) =>
       `<option value="${escapeHtml(b.id)}" ${s.bucket_id === b.id ? 'selected' : ''}>${escapeHtml(b.name)}</option>`
     ).join('');
-    const badges = [];
+    const badges = [renderPlatformBadge(s)];
     if (s.playable === 'unavailable') badges.push('<span class="badge-mini badge-grey">变灰</span>');
     else if (s.playable === 'vip') badges.push('<span class="badge-mini badge-vip">VIP</span>');
     if (s.from_playlists && s.from_playlists.length > 1) {
@@ -651,11 +788,11 @@ async function loadSongs(page = 1) {
 
     return `
       <tr class="${checked ? 'selected' : ''}">
-        <td><input type="checkbox" class="song-cb" value="${s.id}" ${checked ? 'checked' : ''} onchange="toggleSelectSong(${s.id}, this.checked)" /></td>
+        <td><input type="checkbox" class="song-cb" value="${escapeHtml(sidStr)}" ${checked ? 'checked' : ''} onchange="toggleSelectSong('${sidJs}', this.checked)" /></td>
         <td class="tnum" style="color:var(--ink-muted);">${s.order}</td>
         <td>
           <div>
-            <button class="song-title-btn ${s.playable === 'unavailable' ? 'is-grey' : ''}" onclick="openLyricDrawer(${s.id})">${escapeHtml(s.name)}</button>${badges.join('')}
+            <button class="song-title-btn ${s.playable === 'unavailable' ? 'is-grey' : ''}" onclick="openLyricDrawer('${sidJs}')">${escapeHtml(s.name)}</button>${badges.join('')}
           </div>
           ${subHtml}
         </td>
@@ -664,7 +801,7 @@ async function loadSongs(page = 1) {
         </td>
         <td class="tnum" style="color:var(--ink-muted);">${escapeHtml(s.year)}</td>
         <td>
-          <div class="tag-cluster" onclick="openEditSongModal(${s.id})" title="点击微调这首歌的标签">
+          <div class="tag-cluster" onclick="openEditSongModal('${sidJs}')" title="点击微调这首歌的标签">
             <span class="meta-pill lang">${escapeHtml(s.language)}</span>
             <span class="meta-pill ${moodCls}">${escapeHtml(s.mood)}</span>
             <span class="meta-pill">${escapeHtml(s.genre)}</span>
@@ -672,7 +809,7 @@ async function loadSongs(page = 1) {
           </div>
         </td>
         <td>
-          <select class="row-bucket-select" onchange="quickChangeBucket(${s.id}, this.value)">${opts}</select>
+          <select class="row-bucket-select" onchange="quickChangeBucket('${sidJs}', this.value)">${opts}</select>
         </td>
       </tr>`;
   }).join('');
@@ -685,15 +822,17 @@ function changePage(delta) {
 
 /* ---------- 批量选择与编辑 ---------- */
 function toggleSelectSong(songId, checked) {
-  if (checked) state.selectedIds.add(songId);
-  else state.selectedIds.delete(songId);
+  const key = String(songId);
+  if (checked) state.selectedIds.add(key);
+  else state.selectedIds.delete(key);
   updateBatchBar();
 }
 
 function toggleSelectPage(checked) {
   state.currentItems.forEach((s) => {
-    if (checked) state.selectedIds.add(s.id);
-    else state.selectedIds.delete(s.id);
+    const key = String(s.id);
+    if (checked) state.selectedIds.add(key);
+    else state.selectedIds.delete(key);
   });
   document.querySelectorAll('.song-cb').forEach((cb) => {
     cb.checked = checked;
@@ -720,7 +859,7 @@ function updateBatchBar() {
 }
 
 async function applyBatchEdit() {
-  const ids = [...state.selectedIds];
+  const ids = [...state.selectedIds].map(coerceSongIdForApi);
   if (!ids.length) return;
   const bucket_id = document.getElementById('batchBucketSel').value || null;
   const mood = document.getElementById('batchMoodSel').value || null;
@@ -744,7 +883,7 @@ async function applyBatchEdit() {
 }
 
 async function unlockSelectedSongs(reclassify = false) {
-  const ids = [...state.selectedIds];
+  const ids = [...state.selectedIds].map(coerceSongIdForApi);
   if (!ids.length) return;
   if (reclassify && !window.confirm(`确认解锁这 ${ids.length} 首曲目，并按内置规则重新归类？（将放弃当前手动分类）`)) {
     return;
@@ -800,7 +939,7 @@ async function copySelectedForAgent() {
 
 async function quickChangeBucket(songId, newBucketId) {
   try {
-    await api(`/api/songs/${songId}/bucket`, {
+    await api(`/api/songs/${encodeURIComponent(String(songId))}/bucket`, {
       method: 'PATCH',
       body: JSON.stringify({ bucket_id: newBucketId }),
     });
@@ -814,10 +953,7 @@ async function quickChangeBucket(songId, newBucketId) {
 
 /* ---------- 歌词抽屉与单曲微调 ---------- */
 async function openLyricDrawer(songId) {
-  const song = state.currentItems.find((x) => x.id === songId)
-    || state.archItems.find((x) => x.id === songId)
-    || (state.healthData && (state.healthData.grey_songs || []).find((x) => x.id === songId))
-    || null;
+  const song = findSongInClientState(songId);
   state.drawerSong = song || { id: songId, name: `歌曲 #${songId}`, primary_artist: '' };
   document.getElementById('drawerSongTitle').textContent = state.drawerSong.name;
   document.getElementById('drawerSongMeta').textContent = state.drawerSong.artists || '';
@@ -848,21 +984,26 @@ async function openLyricDrawer(songId) {
 
   document.getElementById('lyricDrawer').classList.add('show');
   try {
-    const data = await api(`/api/songs/${songId}/lyric`);
+    const data = await api(`/api/songs/${encodeURIComponent(String(songId))}/lyric`);
     document.getElementById('drawerSongTitle').textContent = data.name;
     document.getElementById('drawerSongMeta').textContent = [data.artists, data.album].filter(Boolean).join(' · ');
     document.getElementById('drawerAppLink').href = data.app_url;
     document.getElementById('drawerWebLink').href = data.web_url;
-    state.drawerOutchainUrl = data.outchain_url;
+    state.drawerOutchainUrl = data.outchain_url || '';
+    const playerBtn = document.getElementById('drawerPlayerBtn');
+    if (playerBtn) {
+      playerBtn.style.display = state.drawerOutchainUrl ? 'inline-flex' : 'none';
+    }
     renderDrawerWikiStrip(data.wiki);
 
     const body = document.getElementById('drawerLyricBody');
+    const platName = (PLAT_META[data.platform] || PLAT_META.netease).name;
     if (data.is_instrumental) {
       body.innerHTML = '<div class="empty-state">这是一首纯音乐作品，暂无歌词。</div>';
     } else if (data.lines && data.lines.length) {
       body.innerHTML = data.lines.map((l) => `<p class="lyric-line">${escapeHtml(l)}</p>`).join('');
     } else {
-      body.innerHTML = '<div class="empty-state">暂未获取到歌词，可点击上方按钮在网易云客户端查看。</div>';
+      body.innerHTML = `<div class="empty-state">暂未获取到歌词，可点击上方按钮在 ${escapeHtml(platName)} 查看。</div>`;
     }
   } catch (e) {
     document.getElementById('drawerLyricBody').innerHTML = `<div class="empty-state">加载歌词失败：${escapeHtml(e.message)}</div>`;
@@ -918,7 +1059,7 @@ function closeLyricDrawer() {
 }
 
 function openEditSongModal(songId) {
-  const s = state.currentItems.find((x) => x.id === songId);
+  const s = findSongInClientState(songId);
   if (!s || !state.overview) {
     showToast('请在曲库列表中编辑该歌曲');
     return;
@@ -948,7 +1089,7 @@ async function saveSongEdit() {
   if (!state.editingSong) return;
   const lock = document.getElementById('editLockCb')?.checked !== false;
   try {
-    await api(`/api/songs/${state.editingSong.id}/bucket`, {
+    await api(`/api/songs/${encodeURIComponent(String(state.editingSong.id))}/bucket`, {
       method: 'PATCH',
       body: JSON.stringify({
         language: document.getElementById('editLang').value,
@@ -972,7 +1113,7 @@ async function unlockEditingSongOnly() {
   try {
     await api('/api/songs/unlock', {
       method: 'POST',
-      body: JSON.stringify({ song_ids: [state.editingSong.id], reclassify: false }),
+      body: JSON.stringify({ song_ids: [coerceSongIdForApi(state.editingSong.id)], reclassify: false }),
     });
     closeModal('editSongModal');
     showToast('已解锁并保留当前分类，已加入待 AI 精分队列');
@@ -1211,7 +1352,7 @@ function renderHealthTabBody() {
     panel.innerHTML = list.map((s) => `
       <div class="list-row">
         <div>
-          <button class="song-title-btn is-grey" onclick="openLyricDrawer(${s.id})">${escapeHtml(s.name)}</button>
+          <button class="song-title-btn is-grey" onclick="openLyricDrawer('${escapeJs(String(s.id))}')">${escapeHtml(s.name)}</button>${renderPlatformBadge(s)}
           <div class="song-sub">${escapeHtml(s.artists)} · ${escapeHtml(s.album || '')}</div>
         </div>
         <span class="badge-mini badge-grey">无版权</span>
@@ -1241,7 +1382,7 @@ function renderHealthTabBody() {
     panel.innerHTML = list.map((s) => `
       <div class="list-row">
         <div>
-          <button class="song-title-btn" onclick="openLyricDrawer(${s.id})">${escapeHtml(s.name)}</button>
+          <button class="song-title-btn" onclick="openLyricDrawer('${escapeJs(String(s.id))}')">${escapeHtml(s.name)}</button>${renderPlatformBadge(s)}
           <div class="song-sub">${escapeHtml(s.artists)} · ${escapeHtml(s.year)}</div>
         </div>
         <span class="badge-mini badge-vip">VIP</span>
@@ -1255,7 +1396,7 @@ function renderHealthTabBody() {
     panel.innerHTML = ex.map((d) => `
       <div class="list-row">
         <div>
-          <strong>${escapeHtml(d.name)}</strong>
+          <strong>${escapeHtml(d.name)}</strong>${renderPlatformBadge(d)}
           <div class="song-sub">${escapeHtml(d.artists)} · 出现在：${escapeHtml((d.playlists || []).join(' / '))}</div>
         </div>
         <span class="badge-mini badge-dup">重复 ${d.count} 次</span>
@@ -1296,12 +1437,13 @@ async function copyGreyText() {
 }
 
 async function syncGreyPlaylist() {
-  if (!ensureLoggedIn()) return;
+  const plat = document.getElementById('greyTargetPlatform')?.value || getPreferredLoggedInPlatform('netease');
+  if (!ensureLoggedIn(plat)) return;
   const name = document.getElementById('greyPlaylistName').value.trim() || '灰歌待复活';
   try {
     await api('/api/sync/grey_playlist', {
       method: 'POST',
-      body: JSON.stringify({ playlist_name: name, mode: 'replace', privacy: true }),
+      body: JSON.stringify({ playlist_name: name, mode: 'replace', privacy: true, platform: plat }),
     });
     openModal('syncModal');
     document.getElementById('confirmSyncBtn').disabled = true;
@@ -1326,18 +1468,24 @@ async function drawArchaeology() {
       }),
     });
     state.archItems = res.items || [];
+    state.archTargetPlatform = getPreferredLoggedInPlatform(state.archTargetPlatform);
     const panel = document.getElementById('archResultPanel');
     if (!state.archItems.length) {
       panel.innerHTML = '<div class="empty-state">沉底候选池为空，可调大沉底范围或取消屏蔽项重试。</div>';
       return;
     }
+    const platOpts = PLAT_ORDER.map((p) =>
+      `<option value="${p}" ${state.archTargetPlatform === p ? 'selected' : ''}>同步到${escapeHtml(PLAT_META[p].short)}</option>`
+    ).join('');
     const header = `
       <div class="section-card-head">
         <div>
           <h3 style="display:inline;">本轮打捞 ${state.archItems.length} 首</h3>
           <span style="font-size:12.5px;color:var(--ink-muted);margin-left:8px;">候选池 ${res.pool_total} 首 · 未抽余量 ${res.fresh_remaining} 首</span>
         </div>
-        <div style="display:flex;gap:8px;align-items:center;">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <button class="btn btn-xs" onclick="copyArchaeologyText()">复制歌单文本</button>
+          <select class="compact-select" id="archTargetPlatSel" style="height:29px;font-size:12.5px;" onchange="state.archTargetPlatform=this.value">${platOpts}</select>
           <input type="text" id="archPlaylistName" value="每日考古" style="width:120px;height:29px;padding:0 9px;border:1px solid var(--border-strong);border-radius:7px;font-size:12.5px;" />
           <button class="btn btn-xs btn-brand" onclick="syncArchaeologyBatch()">推送到隐私歌单</button>
         </div>
@@ -1347,7 +1495,7 @@ async function drawArchaeology() {
         <div style="display:flex;align-items:center;gap:12px;min-width:0;">
           <span class="tnum" style="color:var(--ink-muted);width:24px;">${idx + 1}</span>
           <div style="min-width:0;">
-            <button class="song-title-btn" onclick="openLyricDrawer(${s.id})">${escapeHtml(s.name)}</button>
+            <button class="song-title-btn" onclick="openLyricDrawer('${escapeJs(String(s.id))}')">${escapeHtml(s.name)}</button>${renderPlatformBadge(s)}
             <div class="song-sub">${escapeHtml(s.artists)} · 原第 #${s.order} 位 · ${escapeHtml(s.year)}</div>
           </div>
         </div>
@@ -1362,17 +1510,30 @@ async function drawArchaeology() {
   }
 }
 
+async function copyArchaeologyText() {
+  if (!state.archItems.length) return;
+  try {
+    const txt = state.archItems.map((s) => `${s.name} - ${s.artists}`).join('\n');
+    await navigator.clipboard.writeText(txt);
+    showToast(`已复制 ${state.archItems.length} 首考古曲目文本，可去音乐 App 文字导入歌单`);
+  } catch (e) {
+    showToast('复制失败：' + e.message);
+  }
+}
+
 async function syncArchaeologyBatch() {
-  if (!ensureLoggedIn()) return;
+  const plat = document.getElementById('archTargetPlatSel')?.value || state.archTargetPlatform || 'netease';
+  if (!ensureLoggedIn(plat)) return;
   if (!state.archItems.length) return;
   const name = document.getElementById('archPlaylistName')?.value.trim() || '每日考古';
   try {
     await api('/api/archaeology/sync', {
       method: 'POST',
       body: JSON.stringify({
-        song_ids: state.archItems.map((x) => x.id),
+        song_ids: state.archItems.map((x) => coerceSongIdForApi(x.id)),
         playlist_name: name,
         privacy: true,
+        platform: plat,
       }),
     });
     openModal('syncModal');
@@ -1406,17 +1567,20 @@ async function loadSmartAndLocal() {
     if (!state.smartList.length) {
       spWrap.innerHTML = '<div class="empty-state">还没有智能歌单。在「曲库整理」中组合筛选条件后，点击「存为智能歌单」即可创建。</div>';
     } else {
-      spWrap.innerHTML = state.smartList.map((sp) => `
+      spWrap.innerHTML = state.smartList.map((sp) => {
+        const spPlat = sp.platform || 'netease';
+        return `
         <div class="list-row">
           <div>
-            <strong>${escapeHtml(sp.name)}</strong>
+            <strong>${escapeHtml(sp.name)}</strong>${renderPlatformBadge({ platform: spPlat })}
             <div class="song-sub tnum">当前命中 ${sp.matched_count} 首${sp.limit ? `（取前 ${sp.limit} 首）` : ''} · 排序：${escapeHtml(sp.sort || 'recent')}</div>
           </div>
           <div style="display:flex;gap:6px;">
-            <button class="btn btn-xs" onclick="syncSingleSmart('${escapeJs(sp.id)}')">同步</button>
+            <button class="btn btn-xs" onclick="syncSingleSmart('${escapeJs(sp.id)}', '${escapeJs(spPlat)}')">同步</button>
             <button class="btn btn-xs btn-danger-text" onclick="deleteSmartPlaylist('${escapeJs(sp.id)}')">删除</button>
           </div>
-        </div>`).join('');
+        </div>`;
+      }).join('');
     }
 
     const locals = locRes.playlists || [];
@@ -1429,12 +1593,12 @@ async function loadSmartAndLocal() {
         return `
           <div class="list-row">
             <div>
-              <strong>${escapeHtml(pl.name)}</strong>${isCur ? '<span class="badge-mini badge-dup">当前工作区</span>' : ''}
-              <div class="song-sub tnum">${pl.track_count} 首 · ID ${pl.playlist_id}</div>
+              <strong>${escapeHtml(pl.name)}</strong>${renderPlatformBadge({ platform: pl.platform || 'netease' })}${isCur ? '<span class="badge-mini badge-dup">当前工作区</span>' : ''}
+              <div class="song-sub tnum">${pl.track_count} 首 · ID ${escapeHtml(String(pl.playlist_id))}</div>
             </div>
             <div style="display:flex;gap:6px;">
-              ${isCur ? '' : `<button class="btn btn-xs" onclick="switchLocalPlaylist('${escapeJs(pl.playlist_id)}')">切换</button>`}
-              ${isCur ? '' : `<button class="btn btn-xs btn-ghost" onclick="deleteLocalPlaylist('${escapeJs(pl.playlist_id)}')">移除记录</button>`}
+              ${isCur ? '' : `<button class="btn btn-xs" onclick="switchLocalPlaylist('${escapeJs(String(pl.playlist_id))}')">切换</button>`}
+              ${isCur ? '' : `<button class="btn btn-xs btn-ghost" onclick="deleteLocalPlaylist('${escapeJs(String(pl.playlist_id))}')">移除记录</button>`}
             </div>
           </div>`;
       }).join('');
@@ -1447,6 +1611,8 @@ async function loadSmartAndLocal() {
 function openSaveSmartModal() {
   document.getElementById('smartNameInput').value = buildComboLabel();
   document.getElementById('smartLimitInput').value = '';
+  const pEl = document.getElementById('smartTargetPlatform');
+  if (pEl) pEl.value = getPreferredLoggedInPlatform(pEl.value || 'netease');
   openModal('saveSmartModal');
 }
 
@@ -1454,6 +1620,7 @@ async function saveSmartPlaylist() {
   const name = document.getElementById('smartNameInput').value.trim();
   if (!name) { showToast('请输入智能歌单名称'); return; }
   const rawLimit = document.getElementById('smartLimitInput').value.trim();
+  const platform = document.getElementById('smartTargetPlatform')?.value || 'netease';
   try {
     await api('/api/smart_playlists', {
       method: 'POST',
@@ -1464,6 +1631,7 @@ async function saveSmartPlaylist() {
         limit: rawLimit ? Number(rawLimit) : null,
         privacy: document.getElementById('smartPrivacyCheck').checked,
         mode: 'replace',
+        platform,
       }),
     });
     closeModal('saveSmartModal');
@@ -1484,10 +1652,15 @@ async function deleteSmartPlaylist(spId) {
   }
 }
 
-async function syncSingleSmart(spId) {
-  if (!ensureLoggedIn()) return;
+async function syncSingleSmart(spId, defaultPlat = 'netease') {
+  const overridePlat = document.getElementById('smartSyncPlatformSelect')?.value || '';
+  const targetPlat = overridePlat || defaultPlat || 'netease';
+  if (!ensureLoggedIn(targetPlat)) return;
   try {
-    await api('/api/smart_playlists/sync', { method: 'POST', body: JSON.stringify({ ids: [spId] }) });
+    await api('/api/smart_playlists/sync', {
+      method: 'POST',
+      body: JSON.stringify({ ids: [spId], platform: overridePlat || null }),
+    });
     openModal('syncModal');
     document.getElementById('confirmSyncBtn').disabled = true;
     document.getElementById('syncSelectAllWrap').style.display = 'none';
@@ -1498,9 +1671,20 @@ async function syncSingleSmart(spId) {
 }
 
 async function syncAllSmartPlaylists() {
-  if (!ensureLoggedIn()) return;
+  const overridePlat = document.getElementById('smartSyncPlatformSelect')?.value || '';
+  if (overridePlat) {
+    if (!ensureLoggedIn(overridePlat)) return;
+  } else {
+    const reqPlats = [...new Set(state.smartList.map((s) => s.platform || 'netease'))];
+    for (const rp of reqPlats) {
+      if (!ensureLoggedIn(rp)) return;
+    }
+  }
   try {
-    await api('/api/smart_playlists/sync', { method: 'POST', body: JSON.stringify({}) });
+    await api('/api/smart_playlists/sync', {
+      method: 'POST',
+      body: JSON.stringify({ platform: overridePlat || null }),
+    });
     openModal('syncModal');
     document.getElementById('confirmSyncBtn').disabled = true;
     document.getElementById('syncSelectAllWrap').style.display = 'none';
@@ -1514,10 +1698,11 @@ async function switchLocalPlaylist(pid) {
   try {
     const res = await api('/api/playlists/switch', {
       method: 'POST',
-      body: JSON.stringify({ playlist_id: pid }),
+      body: JSON.stringify({ playlist_id: coerceSongIdForApi(pid) }),
     });
     showToast(`已切换至「${res.name}」`);
     state.filters = createEmptyFilters();
+    syncSimpleFilterControls();
     await loadOverview();
     switchView('library');
     await loadSongs(1);
@@ -1528,7 +1713,7 @@ async function switchLocalPlaylist(pid) {
 
 async function deleteLocalPlaylist(pid) {
   try {
-    await api(`/api/playlists/local/${encodeURIComponent(pid)}`, { method: 'DELETE' });
+    await api(`/api/playlists/local/${encodeURIComponent(String(pid))}`, { method: 'DELETE' });
     showToast('已移除该歌单记录');
     await loadSmartAndLocal();
   } catch (e) {
@@ -1537,18 +1722,21 @@ async function deleteLocalPlaylist(pid) {
 }
 
 async function loadAllOwnedPlaylists() {
-  if (!ensureLoggedIn()) return;
-  if (!window.confirm('将自动拉取你账号下的全部自建源歌单（跳过本工具生成的分类歌单）并合并去重，可能需要十几秒，确定继续吗？')) return;
+  const plat = document.getElementById('ownedPlatformSelect')?.value || getPreferredLoggedInPlatform('netease');
+  if (!ensureLoggedIn(plat)) return;
+  const platName = PLAT_META[plat].name;
+  if (!window.confirm(`将自动拉取你 ${platName} 账号下的全部自建源歌单（跳过本工具生成的分类歌单）并合并去重，确定继续吗？`)) return;
   const btn = document.getElementById('loadAllOwnedBtn');
   btn.disabled = true;
   btn.textContent = '合并整理中...';
   try {
     const res = await api('/api/playlist/load_all_owned', {
       method: 'POST',
-      body: JSON.stringify({ include_subscribed: false, exclude_tool_generated: true }),
+      body: JSON.stringify({ include_subscribed: false, exclude_tool_generated: true, platform: plat }),
     });
     showToast(`已合并 ${res.source_playlists.length} 个自建歌单，共 ${res.total_songs} 首`);
     state.filters = createEmptyFilters();
+    syncSimpleFilterControls();
     await loadOverview();
     switchView('library');
     await loadSongs(1);
@@ -1556,15 +1744,53 @@ async function loadAllOwnedPlaylists() {
     showToast('整理失败：' + e.message);
   } finally {
     btn.disabled = false;
-    btn.textContent = '一键整理全部自建歌单';
+    btn.textContent = '一键整理该平台自建歌单';
   }
 }
 
-/* ---------- 选择 / 合并账号歌单弹窗 ---------- */
+/* ---------- 选择 / 跨平台合并账号歌单弹窗 ---------- */
+function formatMergeSelectionKey(plat, rawId) {
+  const s = String(rawId ?? '').trim();
+  if (s.startsWith('netease:') || s.startsWith('qq:') || s.startsWith('kugou:')) return s;
+  return `${plat}:${s}`;
+}
+
 function openMergeModal(defaultTab = null) {
-  const loggedIn = !!(state.overview && state.overview.account && state.overview.account.logged_in);
+  const anyLoggedIn = PLAT_ORDER.some(isPlatformLoggedIn);
+  state.mergePlatform = getPreferredLoggedInPlatform(state.mergePlatform);
+  state.selectedMergePlaylists = new Map();
+  const curSources = (state.overview?.source_playlist?.source_playlists) || [];
+  curSources.forEach((sp) => {
+    const plat = sp.platform || (String(sp.id).startsWith('qq:') ? 'qq' : (String(sp.id).startsWith('kugou:') ? 'kugou' : 'netease'));
+    const key = formatMergeSelectionKey(plat, sp.id);
+    state.selectedMergePlaylists.set(key, {
+      input: key,
+      id: sp.id,
+      name: sp.name || String(sp.id),
+      trackCount: sp.raw_count || 0,
+      platform: plat,
+    });
+  });
+  updateMergePlatTabButtons();
   openModal('mergeModal');
-  switchMergeTab(defaultTab || (loggedIn ? 'account' : 'links'));
+  switchMergeTab(defaultTab || (anyLoggedIn ? 'account' : 'links'));
+}
+
+function updateMergePlatTabButtons() {
+  PLAT_ORDER.forEach((p) => {
+    const btn = document.getElementById(`mergePlatBtn_${p}`);
+    if (!btn) return;
+    btn.classList.toggle('active', state.mergePlatform === p);
+    const shortName = p === 'qq' ? 'QQ 音乐' : PLAT_META[p].short;
+    const countOnPlat = [...state.selectedMergePlaylists.values()].filter((x) => x.platform === p).length;
+    btn.textContent = countOnPlat > 0 ? `${shortName} (${countOnPlat})` : shortName;
+  });
+}
+
+async function switchMergePlatform(plat) {
+  state.mergePlatform = plat;
+  updateMergePlatTabButtons();
+  await loadAccountPlaylists();
 }
 
 async function switchMergeTab(tab) {
@@ -1572,6 +1798,8 @@ async function switchMergeTab(tab) {
   const isAcc = tab === 'account';
   document.getElementById('mergeTabAccount').style.display = isAcc ? 'block' : 'none';
   document.getElementById('mergeTabLinks').style.display = isAcc ? 'none' : 'block';
+  const platTabs = document.getElementById('mergePlatTabs');
+  if (platTabs) platTabs.style.display = isAcc ? 'inline-flex' : 'none';
   document.getElementById('mergeTabAccountBtn').classList.toggle('active', isAcc);
   document.getElementById('mergeTabLinksBtn').classList.toggle('active', !isAcc);
   if (isAcc) await loadAccountPlaylists();
@@ -1579,45 +1807,66 @@ async function switchMergeTab(tab) {
 
 async function loadAccountPlaylists() {
   const wrap = document.getElementById('accountPlaylistsWrap');
-  if (!state.overview || !state.overview.account || !state.overview.account.logged_in) {
-    wrap.innerHTML = `<div class="empty-state">请先登录网易云账号，再勾选你的歌单。<br/><button class="btn btn-sm btn-brand" style="margin-top:10px;" onclick="closeModal('mergeModal'); openQrModal();">立即登录</button></div>`;
+  const plat = state.mergePlatform || 'netease';
+  const meta = PLAT_META[plat];
+  if (!isPlatformLoggedIn(plat)) {
+    wrap.innerHTML = `<div class="empty-state">尚未连接 ${escapeHtml(meta.name)} 账号。<br/><button class="btn btn-sm btn-brand" style="margin-top:10px;" onclick="closeModal('mergeModal'); openQrModal('${plat}', true);">立即登录 ${escapeHtml(meta.name)}</button></div>`;
+    updateSelectedPlSummary();
     return;
   }
-  wrap.innerHTML = '<div class="empty-state">正在读取你的账号歌单...</div>';
+  wrap.innerHTML = `<div class="empty-state">正在读取你的 ${escapeHtml(meta.name)} 歌单...</div>`;
   try {
     const incSub = document.getElementById('includeSubscribedCb')?.checked ? 'true' : 'false';
-    const data = await api(`/api/netease/playlists?include_subscribed=${incSub}`);
+    const data = await api(`/api/platforms/${plat}/playlists?include_subscribed=${incSub}`);
     state.accountPlaylists = data.playlists || [];
+    state.accountPlaylistsByPlatform[plat] = state.accountPlaylists;
+    if (state.selectedMergePlaylists.size === 0 && state.accountPlaylists.length > 0 && !(state.overview?.has_playlist)) {
+      const defPl = state.accountPlaylists.find((p) => p.is_liked && (p.trackCount || 0) > 0)
+        || state.accountPlaylists.find((p) => (p.trackCount || 0) > 0)
+        || state.accountPlaylists[0];
+      if (defPl) {
+        const key = formatMergeSelectionKey(plat, defPl.id);
+        state.selectedMergePlaylists.set(key, {
+          input: key,
+          id: defPl.id,
+          name: defPl.name,
+          trackCount: defPl.trackCount || 0,
+          platform: plat,
+        });
+      }
+    }
     renderAccountPlaylistsList();
   } catch (e) {
     wrap.innerHTML = `<div class="empty-state">读取失败：${escapeHtml(e.message)}</div>`;
+    updateSelectedPlSummary();
   }
 }
 
 function renderAccountPlaylistsList() {
   const wrap = document.getElementById('accountPlaylistsWrap');
+  const plat = state.mergePlatform || 'netease';
   const q = (document.getElementById('accPlSearch')?.value || '').trim().toLowerCase();
-  const curIds = new Set(((state.overview?.source_playlist?.source_playlists) || []).map((x) => Number(x.id)));
   const items = state.accountPlaylists.filter((pl) => !q || (pl.name || '').toLowerCase().includes(q));
   if (!items.length) {
     wrap.innerHTML = '<div class="empty-state">没有匹配的歌单</div>';
     updateSelectedPlSummary();
     return;
   }
-  wrap.innerHTML = items.map((pl, idx) => {
-    const checked = curIds.size ? curIds.has(Number(pl.id)) : (pl.is_liked || idx === 0);
-    const badges = [];
-    if (pl.is_liked) badges.push('<span class="badge-mini badge-grey">红心</span>');
+  wrap.innerHTML = items.map((pl) => {
+    const key = formatMergeSelectionKey(plat, pl.id);
+    const checked = state.selectedMergePlaylists.has(key);
+    const badges = [renderPlatformBadge({ platform: plat })];
+    if (pl.is_liked) badges.push('<span class="badge-mini badge-grey">我喜欢</span>');
     if (pl.is_tool_generated) badges.push('<span class="badge-mini badge-lock">工具生成</span>');
     if (pl.is_owner === false) badges.push('<span class="badge-mini badge-dust">收藏</span>');
     if (pl.privacy === 10) badges.push('<span class="badge-mini badge-vip">隐私</span>');
     return `
       <label class="list-row" style="cursor:pointer;">
         <div style="display:flex;align-items:center;gap:10px;min-width:0;">
-          <input type="checkbox" class="acc-pl-cb" value="${pl.id}" data-owner="${pl.is_owner !== false}" data-tool="${!!pl.is_tool_generated}" ${checked ? 'checked' : ''} onchange="updateSelectedPlSummary()" />
+          <input type="checkbox" class="acc-pl-cb" value="${escapeHtml(key)}" data-id="${escapeHtml(String(pl.id))}" data-owner="${pl.is_owner !== false}" data-tool="${!!pl.is_tool_generated}" ${checked ? 'checked' : ''} onchange="onToggleMergePlaylist('${escapeJs(key)}', this.checked)" />
           <div style="min-width:0;">
             <div style="font-weight:500;">${escapeHtml(pl.name)}${badges.join('')}</div>
-            <div class="song-sub tnum">ID ${pl.id}${pl.creator_name && pl.is_owner === false ? ` · ${escapeHtml(pl.creator_name)}` : ''}</div>
+            <div class="song-sub tnum">ID ${escapeHtml(String(pl.id))}${pl.creator_name && pl.is_owner === false ? ` · ${escapeHtml(pl.creator_name)}` : ''}</div>
           </div>
         </div>
         <span class="tnum" style="font-size:12.5px;color:var(--ink-muted);white-space:nowrap;">${pl.trackCount} 首</span>
@@ -1626,29 +1875,63 @@ function renderAccountPlaylistsList() {
   updateSelectedPlSummary();
 }
 
-function selectAllSourcePlaylists() {
-  document.querySelectorAll('.acc-pl-cb').forEach((el) => {
-    el.checked = el.dataset.owner === 'true' && el.dataset.tool !== 'true';
-  });
+function onToggleMergePlaylist(key, checked) {
+  const plat = state.mergePlatform || 'netease';
+  if (checked) {
+    const found = state.accountPlaylists.find((p) => formatMergeSelectionKey(plat, p.id) === key);
+    state.selectedMergePlaylists.set(key, {
+      input: key,
+      id: found ? found.id : key,
+      name: found ? found.name : key,
+      trackCount: found ? (found.trackCount || 0) : 0,
+      platform: plat,
+    });
+  } else {
+    state.selectedMergePlaylists.delete(key);
+  }
+  updateMergePlatTabButtons();
   updateSelectedPlSummary();
+}
+
+function selectAllSourcePlaylists() {
+  const plat = state.mergePlatform || 'netease';
+  state.accountPlaylists.forEach((pl) => {
+    const key = formatMergeSelectionKey(plat, pl.id);
+    if (pl.is_owner !== false && !pl.is_tool_generated && (pl.trackCount || 0) > 0) {
+      state.selectedMergePlaylists.set(key, {
+        input: key,
+        id: pl.id,
+        name: pl.name,
+        trackCount: pl.trackCount || 0,
+        platform: plat,
+      });
+    }
+  });
+  renderAccountPlaylistsList();
+  updateMergePlatTabButtons();
 }
 
 function toggleAllAccountPlaylists(flag) {
-  document.querySelectorAll('.acc-pl-cb').forEach((el) => { el.checked = flag; });
-  updateSelectedPlSummary();
+  if (!flag) {
+    state.selectedMergePlaylists.clear();
+  }
+  renderAccountPlaylistsList();
+  updateMergePlatTabButtons();
 }
 
 function updateSelectedPlSummary() {
-  const cbs = [...document.querySelectorAll('.acc-pl-cb:checked')];
-  const byId = new Map(state.accountPlaylists.map((p) => [String(p.id), p]));
-  const total = cbs.reduce((acc, el) => acc + ((byId.get(el.value) || {}).trackCount || 0), 0);
-  document.getElementById('selectedPlSummary').textContent = `已选 ${cbs.length} 个歌单（约 ${total} 首）`;
+  const entries = [...state.selectedMergePlaylists.values()];
+  const total = entries.reduce((acc, item) => acc + (item.trackCount || 0), 0);
+  const plats = [...new Set(entries.map((x) => PLAT_META[x.platform]?.short || x.platform))];
+  const platSuffix = plats.length > 1 ? ` · 跨平台（${plats.join('+')}）` : '';
+  const el = document.getElementById('selectedPlSummary');
+  if (el) el.textContent = `已选 ${entries.length} 个歌单（约 ${total} 首${platSuffix}）`;
 }
 
 async function executeMerge() {
   let inputs = [];
   if (state.mergeTab === 'account') {
-    inputs = [...document.querySelectorAll('.acc-pl-cb:checked')].map((el) => el.value);
+    inputs = [...state.selectedMergePlaylists.keys()];
     if (!inputs.length) { showToast('请至少勾选一个歌单'); return; }
   } else {
     inputs = document.getElementById('mergeLinksInput').value.trim().split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
@@ -1664,6 +1947,7 @@ async function executeMerge() {
         playlist_inputs: inputs,
         merge_name: document.getElementById('mergeCustomName')?.value.trim() || null,
         use_llm: document.getElementById('mergeUseLlm').checked,
+        platform: state.mergePlatform || 'netease',
       }),
     });
     closeModal('mergeModal');
@@ -1721,11 +2005,12 @@ async function onboardImport() {
 }
 
 async function loadMyLikedPlaylist() {
-  if (!ensureLoggedIn()) return;
+  const plat = getPreferredLoggedInPlatform('netease');
+  if (!ensureLoggedIn(plat)) return;
   const btn = document.getElementById('loadMyLikedBtn');
   if (btn) { btn.disabled = true; btn.textContent = '拉取中...'; }
   try {
-    const res = await api('/api/playlist/load_my_liked', { method: 'POST' });
+    const res = await api(`/api/playlist/load_my_liked?platform=${encodeURIComponent(plat)}`, { method: 'POST' });
     showToast(`已载入「${res.playlist_name}」共 ${res.total_songs} 首`);
     await loadOverview();
     await loadSongs(1);
@@ -1736,11 +2021,13 @@ async function loadMyLikedPlaylist() {
   }
 }
 
-/* ---------- 同步弹窗（Move/Copy + 曲目级 Diff + 行内改名 + 歌手打散） ---------- */
-function ensureLoggedIn() {
-  if (state.overview && state.overview.account && state.overview.account.logged_in) return true;
-  showToast('请先登录网易云音乐');
-  openQrModal();
+/* ---------- 同步弹窗（三平台同步 + Move/Copy + 曲目级 Diff + 一键复制文字导入兜底） ---------- */
+function ensureLoggedIn(plat = null) {
+  const target = plat || getPreferredLoggedInPlatform('netease');
+  if (isPlatformLoggedIn(target)) return true;
+  const meta = PLAT_META[target] || PLAT_META.netease;
+  showToast(`请先登录 ${meta.name}`);
+  openQrModal(target);
   return false;
 }
 
@@ -1750,8 +2037,8 @@ function closeSyncModal() {
 }
 
 async function openSyncModal() {
-  if (!ensureLoggedIn()) return;
-  state.syncPrivacy = state.overview.default_privacy !== false;
+  state.syncPlatform = getPreferredLoggedInPlatform(state.syncPlatform);
+  state.syncPrivacy = (state.overview && state.overview.default_privacy !== false);
   state.syncNameDrafts = {};
   openModal('syncModal');
   await refreshSyncPreview();
@@ -1765,38 +2052,67 @@ function captureSyncNameDrafts() {
   });
 }
 
+function buildSyncControlsBarHtml() {
+  const platOpts = PLAT_ORDER.map((p) => {
+    const logged = isPlatformLoggedIn(p);
+    return `<option value="${p}" ${state.syncPlatform === p ? 'selected' : ''}>同步到：${escapeHtml(PLAT_META[p].name)}${logged ? '' : '（未登录）'}</option>`;
+  }).join('');
+  return `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:14px;padding-bottom:12px;border-bottom:1px solid var(--divider);">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <select class="compact-select" style="font-weight:600;" onchange="setSyncPlatform(this.value)" aria-label="同步目标平台">
+          ${platOpts}
+        </select>
+        <div class="seg-tabs">
+          <button class="seg-btn ${state.syncMode === 'copy' ? 'active' : ''}" onclick="setSyncMode('copy')">复制增量（只加不删）</button>
+          <button class="seg-btn ${state.syncMode === 'move' ? 'active' : ''}" onclick="setSyncMode('move')">移动对齐（移出改类旧歌）</button>
+        </div>
+      </div>
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <select class="compact-select" onchange="setSyncSort(this.value)">
+          <option value="recent" ${state.syncSort === 'recent' ? 'selected' : ''}>原歌单顺序</option>
+          <option value="shuffle" ${state.syncSort === 'shuffle' ? 'selected' : ''}>打散同歌手洗牌</option>
+          <option value="pop" ${state.syncSort === 'pop' ? 'selected' : ''}>按热度</option>
+          <option value="dust" ${state.syncSort === 'dust' ? 'selected' : ''}>沉底优先</option>
+        </select>
+        <label style="display:inline-flex;align-items:center;gap:5px;font-size:12.5px;cursor:pointer;">
+          <input type="checkbox" ${state.syncPrivacy ? 'checked' : ''} onchange="setSyncPrivacy(this.checked)" /> 隐私歌单
+        </label>
+      </div>
+    </div>`;
+}
+
 async function refreshSyncPreview() {
   captureSyncNameDrafts();
+  const plat = state.syncPlatform || 'netease';
+  const meta = PLAT_META[plat] || PLAT_META.netease;
+  const titleEl = document.getElementById('syncModalTitle');
+  if (titleEl) titleEl.textContent = `同步分类歌单到 ${meta.name}`;
+
   const body = document.getElementById('syncModalBody');
   const btn = document.getElementById('confirmSyncBtn');
   const selWrap = document.getElementById('syncSelectAllWrap');
   btn.disabled = true;
   selWrap.style.display = 'none';
-  body.innerHTML = '<div class="empty-state">正在比对你的网易云账号歌单，计算曲目差异...</div>';
+
+  const controlsHtml = buildSyncControlsBarHtml();
+  if (!isPlatformLoggedIn(plat)) {
+    state.syncPlan = [];
+    body.innerHTML = controlsHtml + `
+      <div class="empty-state">
+        尚未连接 ${escapeHtml(meta.name)} 账号。<br/>
+        你可以先登录直接写入账号歌单，或点击下方「复制歌单文本（去 App 文字导入）」零登录导入。<br/>
+        <button class="btn btn-sm btn-brand" style="margin-top:12px;" onclick="closeSyncModal(); openQrModal('${plat}');">去连接 ${escapeHtml(meta.name)}</button>
+      </div>`;
+    return;
+  }
+
+  body.innerHTML = controlsHtml + `<div class="empty-state">正在比对你的 ${escapeHtml(meta.name)} 账号歌单并匹配曲目，请稍候...</div>`;
 
   try {
-    const url = `/api/sync/preview?privacy=${state.syncPrivacy}&mode=${encodeURIComponent(state.syncMode)}&sort=${encodeURIComponent(state.syncSort)}`;
+    const url = `/api/sync/preview?platform=${encodeURIComponent(plat)}&privacy=${state.syncPrivacy}&mode=${encodeURIComponent(state.syncMode)}&sort=${encodeURIComponent(state.syncSort)}`;
     const data = await api(url);
     state.syncPlan = data.plan || [];
-
-    const controlsHtml = `
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:14px;padding-bottom:12px;border-bottom:1px solid var(--divider);">
-        <div class="seg-tabs">
-          <button class="seg-btn ${state.syncMode === 'copy' ? 'active' : ''}" onclick="setSyncMode('copy')">复制增量（只加不删）</button>
-          <button class="seg-btn ${state.syncMode === 'move' ? 'active' : ''}" onclick="setSyncMode('move')">移动对齐（移出改类旧歌）</button>
-        </div>
-        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-          <select class="compact-select" onchange="setSyncSort(this.value)">
-            <option value="recent" ${state.syncSort === 'recent' ? 'selected' : ''}>原歌单顺序</option>
-            <option value="shuffle" ${state.syncSort === 'shuffle' ? 'selected' : ''}>打散同歌手洗牌</option>
-            <option value="pop" ${state.syncSort === 'pop' ? 'selected' : ''}>按热度</option>
-            <option value="dust" ${state.syncSort === 'dust' ? 'selected' : ''}>沉底优先</option>
-          </select>
-          <label style="display:inline-flex;align-items:center;gap:5px;font-size:12.5px;cursor:pointer;">
-            <input type="checkbox" ${state.syncPrivacy ? 'checked' : ''} onchange="setSyncPrivacy(this.checked)" /> 隐私歌单
-          </label>
-        </div>
-      </div>`;
 
     const rowsHtml = state.syncPlan.map((p, idx) => {
       if (p.blocked) {
@@ -1818,6 +2134,10 @@ async function refreshSyncPreview() {
           ${(p.to_remove_songs || []).map((s) => `<div class="diff-line diff-del"><span>-</span><span>${escapeHtml(s.name)} - ${escapeHtml(s.artists)}</span></div>`).join('')}
         </div>` : '';
 
+      const matchNote = typeof p.matched_count === 'number'
+        ? ` · 匹配 ${p.matched_count}/${p.target_total} 首${p.unmatched_count > 0 ? `（未匹配 ${p.unmatched_count} 首）` : ''}`
+        : '';
+
       return `
         <div class="sync-plan-item">
           <div class="sync-plan-top">
@@ -1827,7 +2147,7 @@ async function refreshSyncPreview() {
                 <input type="text" class="sync-name-input" data-bucket-id="${escapeHtml(p.bucket_id)}" value="${escapeHtml(state.syncNameDrafts[p.bucket_id] || p.name)}" oninput="state.syncNameDrafts['${escapeJs(p.bucket_id)}']=this.value.trim()"
                   style="width:100%;max-width:240px;height:29px;padding:0 8px;border:1px solid var(--border);border-radius:6px;font-size:13.5px;font-weight:600;" />
                 <div style="font-size:12px;color:var(--ink-muted);margin-top:2px;">
-                  ${p.action === 'create' ? (state.syncPrivacy ? '将新建隐私歌单' : '将新建公开歌单') : `复用已有歌单（现有 ${p.existing_count} 首）`}
+                  ${p.action === 'create' ? (state.syncPrivacy ? '将新建隐私歌单' : '将新建公开歌单') : `复用已有歌单（现有 ${p.existing_count} 首）`}${escapeHtml(matchNote)}
                 </div>
               </div>
             </div>
@@ -1844,18 +2164,66 @@ async function refreshSyncPreview() {
         </div>`;
     }).join('');
 
-    body.innerHTML = controlsHtml + rowsHtml +
-      `<p style="margin:8px 0 0;font-size:12px;color:var(--ink-muted);">红心源歌单「我喜欢的音乐」绝不会被修改；分批限速写入，可放心同步。</p>`;
+    body.innerHTML = buildSyncControlsBarHtml() + rowsHtml +
+      `<p style="margin:8px 0 0;font-size:12px;color:var(--ink-muted);">各平台的「我喜欢 / 默认收藏」原歌单绝不会被修改；也可随时点击下方「复制歌单文本」到手机 App 文字导入。</p>`;
     selWrap.style.display = state.syncPlan.some((p) => !p.blocked) ? 'inline-flex' : 'none';
     updateSyncSelectAllState();
   } catch (e) {
-    body.innerHTML = `<div class="empty-state">预览失败：${escapeHtml(e.message)}</div>`;
+    body.innerHTML = buildSyncControlsBarHtml() + `<div class="empty-state">预览失败：${escapeHtml(e.message)}</div>`;
   }
 }
 
+function setSyncPlatform(plat) { state.syncPlatform = plat; refreshSyncPreview(); }
 function setSyncMode(mode) { state.syncMode = mode; refreshSyncPreview(); }
 function setSyncSort(sort) { state.syncSort = sort; refreshSyncPreview(); }
 function setSyncPrivacy(flag) { state.syncPrivacy = flag; refreshSyncPreview(); }
+
+async function copySelectedBucketsTextForImport() {
+  try {
+    const checkedBoxes = [...document.querySelectorAll('.sync-bucket-cb:checked:not(:disabled)')];
+    const allBuckets = (state.overview && state.overview.buckets) || [];
+    let targetIds = checkedBoxes.map((el) => el.value);
+    if (!targetIds.length) {
+      targetIds = allBuckets.filter((b) => (b.count || 0) > 0).map((b) => b.id);
+    }
+    if (!targetIds.length) {
+      showToast('当前没有可导出的分类曲目');
+      return;
+    }
+    if (targetIds.length === 1) {
+      const bid = targetIds[0];
+      const bObj = allBuckets.find((b) => b.id === bid);
+      const res = await fetch(`/api/export/${encodeURIComponent(bid)}`);
+      const txt = (await res.text()).trim();
+      if (!txt) {
+        showToast('该分类下暂无歌曲');
+        return;
+      }
+      await navigator.clipboard.writeText(txt);
+      showToast(`已复制「${bObj ? bObj.name : bid}」歌单文本，可直接去音乐 App 文字导入`);
+      return;
+    }
+
+    const blocks = [];
+    for (const bid of targetIds) {
+      const bObj = allBuckets.find((b) => b.id === bid);
+      const customName = state.syncNameDrafts[bid] || (bObj ? bObj.name : bid);
+      const res = await fetch(`/api/export/${encodeURIComponent(bid)}`);
+      const txt = (await res.text()).trim();
+      if (txt) {
+        blocks.push(`【${customName}】\n${txt}`);
+      }
+    }
+    if (!blocks.length) {
+      showToast('所选分类下暂无歌曲');
+      return;
+    }
+    await navigator.clipboard.writeText(blocks.join('\n\n'));
+    showToast(`已复制 ${blocks.length} 个分类歌单文本，可粘贴到 QQ 音乐 / 酷狗 / 网易云 App 文字导入`);
+  } catch (e) {
+    showToast('复制失败：' + e.message);
+  }
+}
 
 function toggleDiffBody(idx, btn) {
   const el = document.getElementById(`diffBody_${idx}`);
@@ -1880,6 +2248,8 @@ function updateSyncSelectAllState() {
 }
 
 async function executeSync() {
+  const plat = state.syncPlatform || 'netease';
+  if (!ensureLoggedIn(plat)) return;
   const checked = [...document.querySelectorAll('.sync-bucket-cb:checked:not(:disabled)')].map((el) => el.value);
   if (!checked.length) return;
   if (state.syncMode === 'move') {
@@ -1889,7 +2259,7 @@ async function executeSync() {
       .reduce((acc, p) => acc + (p.will_remove || 0), 0);
     if (totalRemove > 0) {
       const ok = window.confirm(
-        `移动对齐模式将从已选目标歌单中移出共 ${totalRemove} 首不在当前分类里的旧歌（原「我喜欢的音乐」不受影响），确认继续吗？`
+        `移动对齐模式将从已选目标歌单中移出共 ${totalRemove} 首不在当前分类里的旧歌（原「我喜欢」不受影响），确认继续吗？`
       );
       if (!ok) return;
     }
@@ -1911,6 +2281,7 @@ async function executeSync() {
         name_overrides: nameOverrides,
         mode: state.syncMode,
         sort: state.syncSort,
+        platform: plat,
       }),
     });
     pollSyncProgress();
@@ -1928,16 +2299,20 @@ function pollSyncProgress() {
       const st = await api('/api/sync/status');
       const total = st.total_buckets || 1;
       const pct = Math.round((st.done_buckets / total) * 100);
-      const rows = (st.results || []).map((r) => `
+      const platName = (PLAT_META[st.platform] || PLAT_META.netease).name;
+      const rows = (st.results || []).map((r) => {
+        const unm = r.unmatched_count ? ` · 未匹配 ${r.unmatched_count}` : '';
+        return `
         <div class="list-row" style="padding:10px 12px;border:1px solid var(--border);border-radius:10px;margin-bottom:8px;">
           <div><strong>${escapeHtml(r.name)}</strong> <span class="badge-mini badge-dust">${escapeHtml(r.action)}</span></div>
-          <div class="tnum" style="font-size:12.5px;">+${r.added || 0}${r.removed ? ` / -${r.removed}` : ''} · 跳过 ${r.skipped || 0}
+          <div class="tnum" style="font-size:12.5px;">+${r.added || 0}${r.removed ? ` / -${r.removed}` : ''} · 跳过 ${r.skipped || 0}${escapeHtml(unm)}
             ${(r.errors && r.errors.length) ? `<div style="color:var(--brand-ink);">${escapeHtml(r.errors[0])}</div>` : ''}
           </div>
-        </div>`).join('');
+        </div>`;
+      }).join('');
       body.innerHTML = `
         <div style="font-weight:600;font-size:14px;">
-          ${st.running ? `正在同步：${escapeHtml(st.current_bucket || '')}（${st.done_buckets}/${total}）` : (st.error ? '同步出错：' + escapeHtml(st.error) : '全部同步完成，打开网易云音乐即可直接听')}
+          ${st.running ? `正在同步至 ${escapeHtml(platName)}：${escapeHtml(st.current_bucket || '')}（${st.done_buckets}/${total}）` : (st.error ? '同步出错：' + escapeHtml(st.error) : `全部同步完成，打开 ${escapeHtml(platName)} 即可直接收听`)}
         </div>
         <div class="progress-track"><div class="progress-fill" style="width:${st.running ? Math.max(12, pct) : 100}%;"></div></div>
         ${rows}`;
@@ -1965,7 +2340,8 @@ function buildComboLabel() {
 }
 
 function openCustomSyncModal(defaultMode = 'append') {
-  if (!ensureLoggedIn()) return;
+  const pEl = document.getElementById('customTargetPlatform');
+  if (pEl) pEl.value = getPreferredLoggedInPlatform(pEl.value || 'netease');
   document.getElementById('customSyncSummary').innerHTML =
     `当前筛选组合：<strong>${escapeHtml(buildComboLabel())}</strong>（共 <strong>${state.totalMatched}</strong> 首）。`;
   document.getElementById('customSyncMode').value = defaultMode;
@@ -1979,6 +2355,8 @@ function onCustomModeChange() {
 }
 
 async function executeCustomSync() {
+  const plat = document.getElementById('customTargetPlatform')?.value || 'netease';
+  if (!ensureLoggedIn(plat)) return;
   const playlistName = document.getElementById('customPlaylistName').value.trim() || '随心听';
   const mode = document.getElementById('customSyncMode').value;
   if (mode === 'replace' && playlistName !== '随心听') {
@@ -1994,6 +2372,7 @@ async function executeCustomSync() {
         mode,
         privacy: document.getElementById('customPrivacyCheck').checked,
         sort: document.getElementById('customSyncSort').value,
+        platform: plat,
         ...buildFilterPayloadObject(),
       }),
     });
@@ -2566,81 +2945,240 @@ async function rerunRuleClassify(scope, useLlm) {
   }
 }
 
-/* ---------- 登录（扫码 / 插件 / Cookie） ---------- */
-function openQrModal() {
+/* ---------- 多平台登录（网易云音乐 / QQ 音乐 / 酷狗音乐：扫码 / 插件 / Cookie） ---------- */
+function stopQrPolling() {
+  state.qrSeq += 1;
+  state.qrPollingActive = false;
+  if (state.qrTimer) {
+    clearTimeout(state.qrTimer);
+    clearInterval(state.qrTimer);
+    state.qrTimer = null;
+  }
+}
+
+function openQrModal(platform = null, returnToMerge = false) {
+  state.returnToMergeAfterLogin = Boolean(returnToMerge);
+  const initPlat = platform && PLAT_META[platform]
+    ? platform
+    : (PLAT_ORDER.find((p) => !isPlatformLoggedIn(p)) || 'netease');
   openModal('qrModal');
-  switchLoginTab('qr');
+  switchLoginPlatform(initPlat, true);
 }
 
 function closeQrModal() {
-  clearInterval(state.qrTimer);
+  stopQrPolling();
+  state.returnToMergeAfterLogin = false;
   closeModal('qrModal');
 }
 
-function switchLoginTab(tab) {
+function renderLoginModalPlatformChrome() {
+  const plat = state.loginPlatform || 'netease';
+  const meta = PLAT_META[plat] || PLAT_META.netease;
+  PLAT_ORDER.forEach((p) => {
+    const btn = document.getElementById(`loginPlatBtn_${p}`);
+    if (!btn) return;
+    btn.classList.toggle('active', p === plat);
+    const logged = isPlatformLoggedIn(p);
+    btn.textContent = logged ? `${PLAT_META[p].name} (已连)` : PLAT_META[p].name;
+  });
+
+  const titleEl = document.getElementById('loginModalTitle');
+  if (titleEl) titleEl.textContent = `连接 ${meta.name}`;
+
+  const accBar = document.getElementById('loginCurrentAccountBar');
+  const acc = getPlatformAccounts()[plat];
+  if (accBar) {
+    if (acc && acc.logged_in) {
+      accBar.style.display = 'flex';
+      accBar.innerHTML = `
+        <span>当前已登录：<strong>${escapeHtml(acc.nickname || String(acc.user_id || ''))}</strong></span>
+        <button class="btn btn-xs btn-danger-text" onclick="logoutPlatform('${plat}')">退出该平台</button>`;
+    } else {
+      accBar.style.display = 'none';
+      accBar.innerHTML = '';
+    }
+  }
+
+  const qrTabBtn = document.getElementById('tabQrBtn');
+  const cookieTabBtn = document.getElementById('tabCookieBtn');
+  if (qrTabBtn) qrTabBtn.textContent = plat === 'kugou' ? '酷狗 App 扫码' : '手机扫码';
+  if (cookieTabBtn) cookieTabBtn.textContent = plat === 'kugou' ? '粘贴凭证' : '粘贴 Cookie';
+
+  const qqSub = document.getElementById('qqQrSubToggle');
+  if (qqSub) {
+    qqSub.style.display = plat === 'qq' ? 'block' : 'none';
+    document.getElementById('qqQrTypeBtn_qq')?.classList.toggle('active', state.qqQrType === 'qq');
+    document.getElementById('qqQrTypeBtn_wx')?.classList.toggle('active', state.qqQrType === 'wx');
+  }
+
+  const extHint = document.getElementById('extStepSiteHint');
+  if (extHint) {
+    extHint.innerHTML = `在浏览器登录 <a href="${escapeHtml(meta.site)}" target="_blank" rel="noopener" style="color:var(--brand);">${escapeHtml(meta.site.replace('https://', ''))}</a> 后，点击插件图标即可一键同步登录态。`;
+  }
+
+  const cookieLabel = document.getElementById('cookieFieldLabel');
+  const cookieInput = document.getElementById('cookieInput');
+  if (cookieLabel) cookieLabel.textContent = meta.cookieLabel;
+  if (cookieInput) {
+    cookieInput.placeholder = meta.cookiePlaceholder;
+    cookieInput.value = '';
+  }
+}
+
+function switchLoginPlatform(plat, forceRefresh = false) {
+  const nextPlat = PLAT_META[plat] ? plat : 'netease';
+  if (!forceRefresh && state.loginPlatform === nextPlat && state.loginTab === 'qr' && state.qrPollingActive) {
+    return;
+  }
+  state.loginPlatform = nextPlat;
+  renderLoginModalPlatformChrome();
+  switchLoginTab(state.loginTab || 'qr', true);
+}
+
+function switchQqQrType(qrType) {
+  const nextType = qrType === 'wx' ? 'wx' : 'qq';
+  if (state.qqQrType === nextType && state.qrPollingActive) return;
+  state.qqQrType = nextType;
+  document.getElementById('qqQrTypeBtn_qq')?.classList.toggle('active', state.qqQrType === 'qq');
+  document.getElementById('qqQrTypeBtn_wx')?.classList.toggle('active', state.qqQrType === 'wx');
+  if (state.loginPlatform === 'qq' && state.loginTab === 'qr') {
+    startQrFlow();
+  }
+}
+
+function switchLoginTab(tab, forceRefresh = false) {
+  if (!forceRefresh && state.loginTab === tab && tab === 'qr' && state.qrPollingActive) {
+    return;
+  }
+  state.loginTab = tab;
   ['qr', 'ext', 'cookie'].forEach((t) => {
     document.getElementById(`loginTab${t.charAt(0).toUpperCase() + t.slice(1)}`).style.display = t === tab ? 'block' : 'none';
     document.getElementById(`tab${t.charAt(0).toUpperCase() + t.slice(1)}Btn`).classList.toggle('active', t === tab);
   });
   if (tab === 'qr') startQrFlow();
-  else clearInterval(state.qrTimer);
+  else stopQrPolling();
 }
 
 async function startQrFlow() {
-  document.getElementById('qrSvgWrap').innerHTML = '生成中...';
-  document.getElementById('qrStatusText').textContent = '打开手机网易云 App 扫一扫';
-  clearInterval(state.qrTimer);
+  stopQrPolling();
+  const mySeq = state.qrSeq;
+  const plat = state.loginPlatform || 'netease';
+  const meta = PLAT_META[plat] || PLAT_META.netease;
+  const qrType = plat === 'qq' ? state.qqQrType : plat;
+  const wrapEl = document.getElementById('qrSvgWrap');
+  const statusEl = document.getElementById('qrStatusText');
+  wrapEl.innerHTML = '生成二维码中...';
+  statusEl.textContent = (plat === 'qq' && qrType === 'wx') ? meta.wxAppHint : meta.qrAppHint;
+
   try {
-    const data = await api('/api/netease/qr/create', { method: 'POST' });
-    document.getElementById('qrSvgWrap').innerHTML = data.qr_svg;
-    state.qrTimer = setInterval(async () => {
+    const data = await api(`/api/auth/${plat}/qr/create`, {
+      method: 'POST',
+      body: JSON.stringify({ qr_type: qrType }),
+    });
+    if (mySeq !== state.qrSeq || plat !== state.loginPlatform || state.loginTab !== 'qr') return;
+    if (data.qr_svg) {
+      wrapEl.innerHTML = data.qr_svg;
+    } else if (data.qr_image) {
+      wrapEl.innerHTML = `<img src="${escapeHtml(data.qr_image)}" alt="登录二维码" />`;
+    } else {
+      throw new Error('未返回二维码图像数据');
+    }
+
+    state.qrPollingActive = true;
+    const pollStartedAt = Date.now();
+
+    const scheduleNext = (delayMs = 1500) => {
+      if (mySeq !== state.qrSeq || !state.qrPollingActive) return;
+      state.qrTimer = setTimeout(pollOnce, delayMs);
+    };
+
+    async function pollOnce() {
+      if (mySeq !== state.qrSeq || plat !== state.loginPlatform || state.loginTab !== 'qr') {
+        stopQrPolling();
+        return;
+      }
+      if (Date.now() - pollStartedAt > 180000) {
+        stopQrPolling();
+        statusEl.innerHTML = '二维码已超时，<a href="javascript:void(0)" onclick="startQrFlow()" style="color:var(--brand);font-weight:600;">点击重新生成</a>';
+        return;
+      }
       try {
-        const st = await api(`/api/netease/qr/check?unikey=${encodeURIComponent(data.unikey)}`);
+        const st = await api(`/api/auth/${plat}/qr/check?key=${encodeURIComponent(data.unikey)}`);
+        if (mySeq !== state.qrSeq || plat !== state.loginPlatform || state.loginTab !== 'qr') return;
         if (st.code === 800) {
-          document.getElementById('qrStatusText').textContent = '二维码已过期，请关闭重新打开';
-          clearInterval(state.qrTimer);
-        } else if (st.code === 802) {
-          document.getElementById('qrStatusText').textContent = `已扫码（${st.nickname || ''}），请在手机上确认`;
-        } else if (st.code === 803) {
-          clearInterval(state.qrTimer);
-          closeQrModal();
-          showToast('登录成功');
-          await loadOverview();
-        } else if (st.code !== 801) {
-          clearInterval(state.qrTimer);
-          document.getElementById('qrStatusText').textContent = `扫码受限 (${st.code})，请切换「插件一键登」或粘贴 Cookie`;
+          stopQrPolling();
+          statusEl.innerHTML = `${escapeHtml(st.message || '二维码已过期')}，<a href="javascript:void(0)" onclick="startQrFlow()" style="color:var(--brand);font-weight:600;">点击重新生成</a>`;
+          return;
         }
-      } catch (_) {}
-    }, 1800);
+        if (st.code === 802) {
+          statusEl.textContent = `已扫码${st.nickname ? `（${st.nickname}）` : ''}，请在手机上点击确认登录`;
+          scheduleNext(1100);
+          return;
+        }
+        if (st.code === 803) {
+          const shouldReopenMerge = state.returnToMergeAfterLogin;
+          stopQrPolling();
+          await loadOverview();
+          renderLoginModalPlatformChrome();
+          closeQrModal();
+          showToast(`${meta.name} 登录成功`);
+          if (shouldReopenMerge) {
+            state.mergePlatform = plat;
+            openMergeModal('account');
+          }
+          return;
+        }
+        if (st.code !== 801) {
+          stopQrPolling();
+          statusEl.textContent = `扫码受限 (${st.code})，请切换「插件一键登」或粘贴凭证`;
+          return;
+        }
+      } catch (_) {
+        // 单次网络抖动不中断轮询，等待下一拍继续检查同一二维码
+      }
+      scheduleNext(1600);
+    }
+
+    scheduleNext(1500);
   } catch (e) {
-    document.getElementById('qrStatusText').textContent = '获取二维码失败：' + e.message;
+    if (mySeq !== state.qrSeq) return;
+    state.qrPollingActive = false;
+    wrapEl.innerHTML = '<button class="btn btn-sm" onclick="startQrFlow()">重新生成二维码</button>';
+    statusEl.textContent = '获取二维码失败：' + e.message;
   }
 }
 
 async function checkLoginRefreshed() {
+  const plat = state.loginPlatform || 'netease';
+  const meta = PLAT_META[plat] || PLAT_META.netease;
   await loadOverview();
-  if (state.overview && state.overview.account && state.overview.account.logged_in) {
+  renderLoginModalPlatformChrome();
+  const acc = getPlatformAccounts()[plat];
+  if (acc && acc.logged_in) {
     closeQrModal();
-    showToast(`已连接账号：${state.overview.account.nickname}`);
+    showToast(`已连接 ${meta.name}：${acc.nickname}`);
   } else {
-    showToast('尚未检测到登录状态，请确认已在 music.163.com 登录后点击插件图标');
+    showToast(`尚未检测到 ${meta.name} 登录状态，请确认已在官网登录后点击浏览器插件同步`);
   }
 }
 
 async function submitCookieLogin() {
+  const plat = state.loginPlatform || 'netease';
+  const meta = PLAT_META[plat] || PLAT_META.netease;
   const val = document.getElementById('cookieInput').value.trim();
-  if (!val) { showToast('请先粘贴 MUSIC_U 或 Cookie'); return; }
+  if (!val) { showToast(`请先粘贴 ${meta.name} 的登录凭证或 Cookie`); return; }
   const btn = document.getElementById('doCookieLoginBtn');
   btn.disabled = true;
   btn.textContent = '验证中...';
   try {
-    const res = await api('/api/netease/cookie_login', {
+    const res = await api(`/api/auth/${plat}/cookie_login`, {
       method: 'POST',
       body: JSON.stringify({ cookie: val }),
     });
-    closeQrModal();
-    showToast(`登录成功，欢迎 ${res.account.nickname}`);
     await loadOverview();
+    renderLoginModalPlatformChrome();
+    closeQrModal();
+    showToast(`${meta.name} 登录成功，欢迎 ${res.account.nickname}`);
   } catch (e) {
     showToast(e.message);
   } finally {
@@ -2649,10 +3187,16 @@ async function submitCookieLogin() {
   }
 }
 
-async function logoutNetease() {
-  await api('/api/netease/logout', { method: 'POST' });
-  showToast('已退出登录');
+async function logoutPlatform(plat = 'netease') {
+  const meta = PLAT_META[plat] || PLAT_META.netease;
+  await api(`/api/auth/${plat}/logout`, { method: 'POST' });
+  showToast(`已退出 ${meta.name}`);
   await loadOverview();
+  renderLoginModalPlatformChrome();
+}
+
+async function logoutNetease() {
+  await logoutPlatform('netease');
 }
 
 /* ---------- 启动初始化 ---------- */
