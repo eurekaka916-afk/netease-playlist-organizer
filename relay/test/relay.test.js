@@ -59,7 +59,7 @@ test("ping 返回契约字段", async () => {
   assert.equal(res.status, 200);
   assert.equal(res.json.ok, true);
   assert.equal(res.json.data.service, "npo-relay");
-  assert.equal(res.json.data.version, "2.3.0");
+  assert.equal(res.json.data.version, "2.4.0");
   assert.equal(typeof res.json.data.time, "number");
 });
 
@@ -98,7 +98,10 @@ test("CORS 预检：允许方法与请求头正确，非白名单 403", async ()
   assert.equal(ok.status, 204);
   assert.equal(ok.headers.get("access-control-allow-origin"), "https://me.github.io");
   assert.equal(ok.headers.get("access-control-allow-methods"), "GET, POST, OPTIONS");
-  assert.equal(ok.headers.get("access-control-allow-headers"), "Content-Type, X-NE-Cookie");
+  assert.equal(
+    ok.headers.get("access-control-allow-headers"),
+    "Content-Type, X-NE-Cookie, X-Auth-Cookie, X-Platform",
+  );
   const bad = await r.call("/v1/playlist/add", { method: "OPTIONS", origin: "https://other.github.io" });
   assert.equal(bad.status, 403);
   assert.equal(bad.headers.get("access-control-allow-origin"), null);
