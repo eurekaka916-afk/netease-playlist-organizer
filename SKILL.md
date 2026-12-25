@@ -1,16 +1,17 @@
 ---
 name: netease-playlist-organizer
 description: >-
-  Analyze, merge, deduplicate, classify, and organize one or multiple NetEase Cloud
-  Music playlists (including "Liked Songs / 我喜欢的音乐" and self-created playlists) by
-  language, mood, genre, and scene, with switchable classification templates, custom
-  buckets, unavailable/VIP track health checks, a browser extension for one-click
-  cookie login, and safe incremental syncing back to private NetEase playlists.
+  Analyze, merge, deduplicate, classify, and organize one or multiple playlists across
+  NetEase Cloud Music, QQ Music, and Kugou Music (including "Liked Songs / 我喜欢的音乐 /
+  我喜欢 / 默认收藏" and self-created playlists) by language, mood, genre, and scene,
+  with switchable classification templates, custom buckets, unavailable/VIP track health
+  checks, a browser extension for multi-platform cookie login, and safe cross-platform
+  incremental syncing or plain-text export.
 ---
 
-# 网易云歌单自动整理 Skill
+# 多平台音乐歌单自动整理 Skill（网易云 / QQ 音乐 / 酷狗音乐）
 
-用于分析和整理网易云音乐歌单（支持“我喜欢的音乐”以及全账号任意多个自建歌单的合并去重、单歌单独立切换与歌单体检）。内置 5 套预设分类模板并支持自由增删自定义大类与指定默认归类（兜底），同时提供本地桌面控制台与手机在线网页版（`web/` + `relay/`），按语种、情绪、曲风、官方二级细分曲风、场景自由组合筛选，再安全同步回网易云隐私歌单。
+用于分析和整理网易云音乐、QQ 音乐、酷狗音乐歌单（支持三平台“我喜欢的音乐 / 我喜欢 / 默认收藏”及任意多个自建歌单的单平台独立整理、跨平台合并去重与歌单体检）。内置 5 套预设分类模板并支持自由增删自定义大类与指定默认归类（兜底），同时提供本地桌面控制台与手机在线网页版（`web/` + `relay/`），按语种、情绪、曲风、官方二级细分曲风、场景自由组合筛选，再安全写回目标平台歌单（跨平台曲目自动搜歌匹配，并提供纯文本导入兜底）。
 
 ## 适用场景
 
@@ -37,16 +38,16 @@ python3 -m venv .venv
 ./.venv/bin/python -m pip install -r requirements.txt
 ```
 
-### 2. 拉取并分析单个或多个歌单
+### 2. 拉取并分析单个或多个歌单（支持跨平台混传）
 
-获取用户的网易云歌单分享链接（支持 `163cn.tv` 短链、普通链接或纯数字 ID，可一次传入多个合并去重），使用 `.venv` 内的 Python 运行 [analyze_playlist.py](./scripts/analyze_playlist.py)：
+获取用户的网易云、QQ 音乐或酷狗歌单分享链接（支持 `music.163.com`、`163cn.tv`、`y.qq.com`、`c6.y.qq.com`、`kugou.com`、`t1.kugou.com` 短链或带前缀 ID `qq:<id>` / `kugou:<id>`，可一次混合传入多个平台链接合并去重），使用 `.venv` 内的 Python 运行 [analyze_playlist.py](./scripts/analyze_playlist.py)：
 
 ```bash
 # Windows (PowerShell)
-.\.venv\Scripts\python.exe scripts/analyze_playlist.py "https://music.163.com/playlist?id=<ID_1>" "https://music.163.com/playlist?id=<ID_2>"
+.\.venv\Scripts\python.exe scripts/analyze_playlist.py "https://music.163.com/playlist?id=<ID_1>" "https://y.qq.com/n/ryqq/playlist/<ID_2>" "https://t1.kugou.com/<SHORT>"
 
 # macOS / Linux
-./.venv/bin/python scripts/analyze_playlist.py "https://music.163.com/playlist?id=<ID_1>" "https://music.163.com/playlist?id=<ID_2>"
+./.venv/bin/python scripts/analyze_playlist.py "https://music.163.com/playlist?id=<ID_1>" "https://y.qq.com/n/ryqq/playlist/<ID_2>" "https://t1.kugou.com/<SHORT>"
 ```
 
 脚本会拉取全部曲目元数据与播放权限（识别变灰/VIP 曲目）、自动合并去重、对港乐及双语曲目补齐歌词特征、基于 350+ 歌手画像与版本特征完成精细四维标注（11 曲风、6 情绪、8 场景），并输出统计结果与 `recommended_template` 智能模板建议。根据真实数据向用户汇报歌单构成；如果用户的欧美/说唱/电音/二次元占比高，应主动建议切换到「氛围与流派 8 分法」等更适配的模板，或通过 `POST /api/config/buckets` 为用户量身定制分类方案，避免把上千首外语歌全堆在默认欧美大类里。

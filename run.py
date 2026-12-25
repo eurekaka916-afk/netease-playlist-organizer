@@ -46,7 +46,7 @@ def main() -> None:
         print(f"提示：默认端口 {args.port} 已被占用，已自动切换至空闲端口 {port}")
 
     url = f"http://{args.host}:{port}"
-    print(f"歌单自动整理器 v2.0 正在启动：{url}")
+    print(f"歌单自动整理器 v2.4 正在启动：{url}")
     if not args.no_browser:
         threading.Thread(target=_open_browser_later, args=(url,), daemon=True).start()
 
