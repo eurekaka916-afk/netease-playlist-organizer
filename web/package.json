@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test test/regex.test.mjs test/unit.test.mjs test/parity.test.mjs"
+    "test": "node --test test/regex.test.mjs test/unit.test.mjs test/parity.test.mjs",
+    "test:ui": "node --test test/ui/*.test.mjs"
   }
 }

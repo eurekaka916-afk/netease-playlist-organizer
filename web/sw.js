@@ -1,6 +1,6 @@
 // 离线壳：只缓存应用自身的静态文件，不碰 /v1/ 接口和任何跨域请求。
 // 更新应用时改 VERSION，激活时会清掉旧版本的缓存。
-const VERSION = "2.3.0-r9";
+const VERSION = "2.4.0-r2";
 const CACHE = `npo-shell-${VERSION}`;
 
 const SHELL = [
@@ -14,6 +14,7 @@ const SHELL = [
   "./icons/apple-touch-icon.png",
   "./js/app.js",
   "./js/config.js",
+  "./js/platforms.js",
   "./js/store.js",
   "./js/relay-client.js",
   "./js/sync-plan.js",
