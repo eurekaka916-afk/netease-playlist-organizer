@@ -8,7 +8,7 @@
 //   app.example.com            不带协议的主机名，匹配 http/https
 
 const ALLOW_METHODS = "GET, POST, OPTIONS";
-const ALLOW_HEADERS = "Content-Type, X-NE-Cookie";
+const ALLOW_HEADERS = "Content-Type, X-NE-Cookie, X-Auth-Cookie, X-Platform";
 
 function escapeRegex(s) {
   return s.replace(/[.+?^${}()|[\]\\]/g, "\\$&");

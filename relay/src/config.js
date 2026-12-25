@@ -1,6 +1,6 @@
 // 环境变量解析：所有配置都有安全默认值，非法值回退默认值而不是抛错。
 
-export const VERSION = "2.3.0";
+export const VERSION = "2.4.0";
 export const SERVICE_NAME = "npo-relay";
 export const MAX_BODY_BYTES = 64 * 1024;
 

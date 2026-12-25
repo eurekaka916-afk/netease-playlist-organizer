@@ -1,7 +1,8 @@
 // 日志：所有输出统一经过脱敏，绝不记录 Cookie、MUSIC_U、验证码、完整手机号。
 // 路由层本身也不会把请求头、请求体、查询串交给日志，这里是第二道防线。
 
-const COOKIE_PAIR = /\b(MUSIC_[A-Z_]+|__csrf|NMTID|__remember_me|X-NE-Cookie|Cookie)\s*[=:]\s*[^;\s,]+/gi;
+const COOKIE_PAIR =
+  /\b(MUSIC_[A-Z_]+|__csrf|NMTID|__remember_me|qm_keyst|qqmusic_key|p_skey|skey|pt4_token|qrsig|musickey|Kugoo|token|X-NE-Cookie|X-Auth-Cookie|Cookie)\b"?\s*[=:]\s*"?[^;\s,"'}]+/gi;
 const LONG_TOKEN = /[A-Za-z0-9+/_-]{40,}={0,2}/g;
 const PHONE = /(?<!\d)(1\d{2})\d{4}(\d{4})(?!\d)/g;
 const CAPTCHA_FIELD = /("?captcha"?\s*[:=]\s*"?)\d{3,8}/gi;

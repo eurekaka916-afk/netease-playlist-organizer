@@ -1,4 +1,4 @@
-// 中转服务核心：只依赖 Web 标准 API（Request/Response/fetch/crypto.subtle/URL），
+// 中转服务核心：只依赖 Web 标准 API（Request/Response/fetch/crypto.subtle/URL）与纯 JS 哈希，
 // 可同时运行在 Node 18+、Cloudflare Workers 与腾讯云开发云函数。
 //
 // 用法：const handler = createHandler({ cache, env, fetchImpl }); const res = await handler(request, { ip });
@@ -9,8 +9,13 @@ import { corsHeaders, createOriginMatcher } from "./cors.js";
 import { createRateLimiter } from "./ratelimit.js";
 import { createLogger } from "./log.js";
 import { createMemoryCache } from "./cache.js";
+import { parsePlatform } from "./validate.js";
 import { createNeteaseClient } from "./netease/client.js";
 import { cookieFromHeader, MAX_COOKIE_CHARS } from "./netease/cookies.js";
+import { createQqMusicClient } from "./qqmusic/client.js";
+import { parseQqCookie } from "./qqmusic/sign.js";
+import { createKugouClient } from "./kugou/client.js";
+import { parseKugouCookie } from "./kugou/crypto.js";
 import { createOwnerGuard } from "./routes/guard.js";
 import { ROUTES } from "./routes/index.js";
 
@@ -18,6 +23,12 @@ const JSON_HEADERS = {
   "Content-Type": "application/json; charset=utf-8",
   "Cache-Control": "no-store",
   "X-Content-Type-Options": "nosniff",
+};
+
+const AUTH_PROMPTS = {
+  netease: "请先登录网易云账号",
+  qq: "请先登录 QQ 音乐账号",
+  kugou: "请先登录酷狗音乐账号",
 };
 
 function jsonResponse(status, payload, extraHeaders) {
@@ -83,6 +94,13 @@ function clientIp(request, info) {
   return "unknown";
 }
 
+function parsePlatformCookie(platform, headerCookie) {
+  if (!headerCookie || headerCookie.length > MAX_COOKIE_CHARS) return null;
+  if (platform === "qq") return parseQqCookie(headerCookie);
+  if (platform === "kugou") return parseKugouCookie(headerCookie);
+  return cookieFromHeader(headerCookie);
+}
+
 /** 缓存读写失败不应拖垮请求：降级为未命中。 */
 function guardCache(cache, logger) {
   return {
@@ -125,7 +143,21 @@ export function createHandler({ cache, env = {}, fetchImpl, logger, now, sleep, 
   const sharedCache = guardCache(cache || createMemoryCache({ now: clock }), log);
 
   const ne = createNeteaseClient({ fetchImpl: doFetch, sleep: doSleep, timeoutMs: cfg.upstreamTimeoutMs });
-  const guard = createOwnerGuard({ ne, ttlSec: cfg.ownerCacheTtlSec, now: clock });
+  const qq = createQqMusicClient({
+    fetchImpl: doFetch,
+    sleep: doSleep,
+    now: clock,
+    random: rnd,
+    timeoutMs: cfg.upstreamTimeoutMs,
+  });
+  const kg = createKugouClient({
+    fetchImpl: doFetch,
+    sleep: doSleep,
+    now: clock,
+    random: rnd,
+    timeoutMs: cfg.upstreamTimeoutMs,
+  });
+  const guard = createOwnerGuard({ ne, qq, kg, ttlSec: cfg.ownerCacheTtlSec, now: clock });
   const limiter = createRateLimiter({ limits: cfg.limits, now: clock });
   const originAllowed = createOriginMatcher(cfg.allowOrigins);
   const routeIndex = new Map(ROUTES.map((r) => [`${r.method} ${r.path}`, r]));
@@ -152,7 +184,10 @@ export function createHandler({ cache, env = {}, fetchImpl, logger, now, sleep, 
       if (origin) {
         if (!originAllowed(origin)) {
           return finish(
-            jsonResponse(403, errorPayload("ORIGIN_NOT_ALLOWED", "这个网站没有被允许使用本中转服务，请检查中转的 ALLOW_ORIGINS 配置")),
+            jsonResponse(
+              403,
+              errorPayload("ORIGIN_NOT_ALLOWED", "这个网站没有被允许使用本中转服务，请检查中转的 ALLOW_ORIGINS 配置"),
+            ),
           );
         }
         cors = corsHeaders(origin);
@@ -177,22 +212,32 @@ export function createHandler({ cache, env = {}, fetchImpl, logger, now, sleep, 
         });
       }
 
-      const headerCookie = request.headers.get("x-ne-cookie");
-      const cookie =
-        headerCookie && headerCookie.length <= MAX_COOKIE_CHARS ? cookieFromHeader(headerCookie) : null;
+      const body = route.body ? await readJsonBody(request) : {};
+      const rawPlatform =
+        url.searchParams.get("platform") ||
+        (body && body.platform) ||
+        request.headers.get("x-platform") ||
+        "netease";
+      const platform = parsePlatform(rawPlatform);
+
+      const headerCookie = request.headers.get("x-auth-cookie") || request.headers.get("x-ne-cookie");
+      const cookie = parsePlatformCookie(platform, headerCookie);
       if (route.auth && !cookie) {
-        throw new RelayError(401, "UNAUTHORIZED", "请先登录网易云账号");
+        throw new RelayError(401, "UNAUTHORIZED", AUTH_PROMPTS[platform] || AUTH_PROMPTS.netease);
       }
 
-      const body = route.body ? await readJsonBody(request) : {};
       const ctx = {
         request,
         query: url.searchParams,
         body,
+        platform,
         cookie,
         cfg,
         cache: sharedCache,
+        fetchImpl: doFetch,
         ne,
+        qq,
+        kg,
         guard,
         now: clock,
         sleep: doSleep,
