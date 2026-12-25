@@ -1,15 +1,39 @@
-// 粘贴链接导入表单：首页副界面与「切换或合并歌单」抽屉共用。
-import { h, toast } from "./dom.js";
+// 粘贴链接导入表单：支持网易云、QQ 音乐、酷狗音乐链接混合粘贴，并自动通过中转展开 App 分享短链。
+import { h } from "./dom.js";
+import { PLATFORM_ORDER, platformInfo, normalizePlatform } from "../platforms.js";
 import { parsePlaylistInput, SHORT_LINK_HINT } from "./link-parse.js";
 
-/**
- * createImportForm(ctx, { importer, allowReplace, defaultReplace, onDone })
- * 返回表单根节点。
- */
 export function createImportForm(ctx, { importer, allowReplace = false, defaultReplace = true, onDone } = {}) {
+  let defaultPlatform = normalizePlatform(ctx.activePlatform || "netease");
+
+  const platBar = h(
+    "div.seg.seg-wide",
+    { role: "group", "aria-label": "纯数字 ID 默认平台" },
+    PLATFORM_ORDER.map((p) =>
+      h(
+        "button",
+        {
+          type: "button",
+          dataset: { plat: p },
+          class: p === defaultPlatform ? "is-on" : "",
+          "aria-pressed": String(p === defaultPlatform),
+          onclick: () => {
+            defaultPlatform = p;
+            for (const b of platBar.querySelectorAll("button")) {
+              const on = b.dataset.plat === p;
+              b.classList.toggle("is-on", on);
+              b.setAttribute("aria-pressed", String(on));
+            }
+          },
+        },
+        platformInfo(p).short,
+      ),
+    ),
+  );
+
   const input = h("textarea.field.field-area", {
     rows: "4",
-    placeholder: "粘贴歌单链接或分享文案，一次可以贴好几个",
+    placeholder: "粘贴网易云 / QQ 音乐 / 酷狗歌单链接或分享文案（支持多平台混贴，一次可贴多个）",
     "aria-label": "歌单链接或分享文案",
     autocapitalize: "off",
     spellcheck: "false",
@@ -24,7 +48,7 @@ export function createImportForm(ctx, { importer, allowReplace = false, defaultR
   );
   const extra = [];
   if (allowReplace) {
-    const modeHint = h("p.hint.mode-hint", replaceMode ? "替换当前曲库，只整理粘贴的歌单。" : "保留当前曲库，把粘贴的歌单合并进来去重。");
+    const modeHint = h("p.hint.mode-hint", replaceMode ? "替换当前曲库，只整理粘贴的歌单。" : "保留当前曲库，把粘贴的歌单跨平台合并进来并自动去重。");
     const btnSwitch = h(
       "button",
       {
@@ -55,7 +79,7 @@ export function createImportForm(ctx, { importer, allowReplace = false, defaultR
           btnMerge.setAttribute("aria-pressed", "true");
           btnSwitch.classList.remove("is-on");
           btnSwitch.setAttribute("aria-pressed", "false");
-          modeHint.textContent = "保留当前曲库，把粘贴的歌单合并进来去重。";
+          modeHint.textContent = "保留当前曲库，把粘贴的歌单跨平台合并进来并自动去重。";
           goBtn.textContent = "合并到当前曲库";
         },
       },
@@ -71,22 +95,54 @@ export function createImportForm(ctx, { importer, allowReplace = false, defaultR
   };
 
   async function submit() {
-    const parsed = parsePlaylistInput(input.value);
-    if (!parsed.ids.length) {
-      if (parsed.shortLinks.length) showNotice(SHORT_LINK_HINT, "warn");
+    const parsed = parsePlaylistInput(input.value, { defaultPlatform });
+    const entries = [...(parsed.entries || [])];
+    const unresolvedShorts = [];
+
+    if (parsed.shortLinks && parsed.shortLinks.length) {
+      goBtn.disabled = true;
+      input.disabled = true;
+      showNotice("正在解析分享短链接……");
+      for (const sUrl of parsed.shortLinks) {
+        try {
+          if (typeof ctx.client.resolveLink === "function") {
+            const r = await ctx.client.resolveLink(sUrl);
+            if (r && r.id) {
+              const plat = normalizePlatform(r.platform || defaultPlatform);
+              const eid = plat === "qq" && !String(r.id).startsWith("qq:")
+                ? `qq:${r.id}`
+                : plat === "kugou" && !String(r.id).startsWith("kugou:")
+                  ? `kugou:${r.id}`
+                  : String(r.id);
+              if (!entries.some((x) => x.id === eid)) entries.push({ platform: plat, id: eid });
+              continue;
+            }
+          }
+          unresolvedShorts.push(sUrl);
+        } catch (_) {
+          unresolvedShorts.push(sUrl);
+        }
+      }
+      goBtn.disabled = false;
+      input.disabled = false;
+    }
+
+    if (!entries.length) {
+      if (unresolvedShorts.length) showNotice(SHORT_LINK_HINT, "warn");
       else if (parsed.unsupported) showNotice("这个链接不是歌单。目前只支持歌单链接，不支持专辑和单曲。", "warn");
-      else showNotice("没认出歌单。可以粘贴 music.163.com 或 y.music.163.com 开头的歌单链接，或者直接贴歌单的数字 ID。", "warn");
+      else showNotice("没认出歌单。支持粘贴网易云、QQ 音乐、酷狗音乐的歌单分享链接，或直接输入歌单 ID。", "warn");
       return;
     }
     goBtn.disabled = true;
     input.disabled = true;
-    const hint = parsed.shortLinks.length ? `另有 ${parsed.shortLinks.length} 个短链接没法识别，已跳过。` : "";
+    const hint = unresolvedShorts.length ? `另有 ${unresolvedShorts.length} 个短链接没能展开，已跳过。` : "";
     try {
-      const res = await importer.addPlaylists(parsed.ids, {
+      const res = await importer.addPlaylists(entries, {
         replace: replaceMode,
-        onStep: ({ index, count }) => showNotice(`正在读取歌单 ${index} / ${count}……`),
+        defaultPlatform,
+        onStep: ({ index, count, platform }) => showNotice(`正在读取${platformInfo(platform).short}歌单 ${index} / ${count}……`),
       });
-      if (!res.added && !replaceMode && res.errors.length === parsed.ids.length) {
+      if (!res.added && !replaceMode && res.errors.length === entries.length) {
         const first = res.errors[0];
         showNotice(`${first.message}${hint ? ` ${hint}` : ""}`, "error");
         return;
@@ -95,27 +151,27 @@ export function createImportForm(ctx, { importer, allowReplace = false, defaultR
         showNotice(`${res.errors[0].message}${hint ? ` ${hint}` : ""}`, "error");
         return;
       }
-      const errText = res.errors.length ? `有 ${res.errors.length} 个歌单没读到：${res.errors.map((e) => e.message).join("；")}。` : "";
-      toast(`${replaceMode ? "已切换并载入" : "已加入"} ${res.added} 首歌。${errText}${hint}`, { kind: res.errors.length ? "warn" : "info", ms: 4500 });
       input.value = "";
       showNotice("");
       importer.startEnrich();
       if (onDone) onDone(res);
     } catch (err) {
-      showNotice((err && err.message) || "导入失败了，稍后再试。", "error");
+      showNotice((err && err.message) || "导入失败，稍后再试。", "error");
     } finally {
       goBtn.disabled = false;
       input.disabled = false;
     }
   }
+
   goBtn.addEventListener("click", submit);
 
   return h(
-    "div.import-form",
+    "div.import-form.stack",
     ...extra,
+    h("div.stack-tight", h("span.muted.tiny", "完整链接会自动识别平台；只填纯数字 ID 时按下方平台处理："), platBar),
     input,
     notice,
     goBtn,
-    h("p.hint", "歌单数据只存在你的手机里。读取歌曲要经过中转服务，中转不会保存任何内容。"),
+    h("p.hint", "歌单数据只存在你的手机里。读取歌曲要经过无状态中转服务转发，中转不保存任何内容。"),
   );
 }

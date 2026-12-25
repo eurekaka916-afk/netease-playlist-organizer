@@ -1,5 +1,6 @@
 // 歌曲卡片行：整理页与筛选页共用。固定行高，配合虚拟列表。
 import { h, icon } from "./dom.js";
+import { platformInfo } from "../platforms.js";
 import { createVirtualList } from "./virtual-list.js";
 
 export const ROW_HEIGHT = 68;
@@ -8,6 +9,12 @@ export function createSongList(ctx, { onOpen, emptyText = "没有符合条件的
   function renderRow(item) {
     const sub = [item.artists, item.album, item.year_int ? String(item.year_int) : ""].filter(Boolean).join(" · ");
     const pills = [];
+    const multiPlats = ctx.platformsWithCounts ? ctx.platformsWithCounts().length > 1 : false;
+    const itemPlats = Array.isArray(item.platforms) && item.platforms.length ? item.platforms : item.platform ? [item.platform] : [];
+    if ((multiPlats && itemPlats.length) || (itemPlats.length === 1 && itemPlats[0] !== "netease") || itemPlats.length > 1) {
+      const badgeLabel = itemPlats.map((p) => platformInfo(p).badge).join("+");
+      pills.push(h("span.pill.pill-plat", badgeLabel));
+    }
     const firstSub = item.subgenres && item.subgenres[0];
     pills.push(h("span.pill", firstSub || item.genre));
     if (item.playable === "unavailable") pills.push(h("span.pill.pill-warn", "变灰"));

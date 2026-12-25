@@ -9,6 +9,7 @@ import { openAiRefineDrawer, getPendingAiItems } from "./ai-refine.js";
 import { openBucketEditorDrawer } from "./bucket-editor.js";
 import { findFallbackBucket } from "./context.js";
 import { avatar } from "./tab-me.js";
+import { PLATFORM_ORDER, inferSongPlatform, platformInfo } from "../platforms.js";
 
 export function mountOrganize(ctx, root, { importer }) {
   const head = h(
@@ -78,16 +79,22 @@ export function mountOrganize(ctx, root, { importer }) {
   let accountKey = "";
   let inlineLogin = null;
 
-  function openLoginDrawer() {
+  function openLoginDrawer(initialPlatform = "") {
     let lp = null;
-    const d = openDrawer({ title: "扫码登录", tall: true, onClose: () => lp && lp.stop() });
-    lp = createLoginPanels(ctx, { onLoggedIn: () => d.close() });
-    d.body.append(h("p.hint", "登录后，分好类的歌单可以直接写进你的账号，也能读取私密歌单。"), lp.el);
+    const d = openDrawer({ title: "扫码登录音乐账号", tall: true, onClose: () => lp && lp.stop() });
+    lp = createLoginPanels(ctx, { initialPlatform: initialPlatform || ctx.activePlatform, onLoggedIn: () => d.close() });
+    d.body.append(h("p.hint", "支持网易云、QQ 音乐、酷狗音乐扫码登录；登录后可读取本人歌单，也能把整理好的歌单直接写回账号。"), lp.el);
+  }
+
+  function getLoggedPlatforms() {
+    if (typeof ctx.loggedInPlatforms === "function") return ctx.loggedInPlatforms();
+    return ctx.session ? ["netease"] : [];
   }
 
   function renderAccount() {
     const has = ctx.ws.songs.length > 0;
-    const key = `${ctx.session ? "in" : "out"}:${has ? "list" : "empty"}`;
+    const loggedPlats = getLoggedPlatforms();
+    const key = `${loggedPlats.join(",")}:${ctx.activePlatform || "netease"}:${has ? "list" : "empty"}`;
     if (key === accountKey) return;
     accountKey = key;
     if (inlineLogin) {
@@ -95,24 +102,38 @@ export function mountOrganize(ctx, root, { importer }) {
       inlineLogin = null;
     }
     clear(accountSlot);
-    if (ctx.session) {
-      const acc = ctx.session.account || {};
+    if (loggedPlats.length > 0) {
+      const displayPlat = loggedPlats.includes(ctx.activePlatform) ? ctx.activePlatform : loggedPlats[0];
+      const sess = typeof ctx.getSession === "function" ? ctx.getSession(displayPlat) : ctx.session;
+      const acc = (sess && sess.account) || {};
+      const connectedNames = loggedPlats.map((p) => platformInfo(p).short).join(" / ");
+      const nextUnconnected = PLATFORM_ORDER.find((p) => !loggedPlats.includes(p));
       accountSlot.append(
         h(
           "div.account-strip",
           avatar(acc),
           h(
             "div.account-strip-main",
-            h("div.account-name", acc.nickname || "已登录"),
-            h("div.muted", has ? "已登录，分好类的歌单可直接写进账号" : "已登录，在下方勾选歌单就能开始整理"),
+            h("div.account-name", `${acc.nickname || "已登录"}（${connectedNames}）`),
+            h("div.muted", has ? "已连接，分好类的歌单可直接写回对应账号" : "已登录，在下方勾选歌单就能开始整理"),
           ),
-          has
-            ? h(
-                "button.btn.btn-small",
-                { type: "button", id: "home-my-playlists-btn", onclick: () => openSwitchOrMergeDrawer(true) },
-                "切换歌单",
-              )
-            : null,
+          h(
+            "div.account-strip-actions",
+            nextUnconnected
+              ? h(
+                  "button.btn.btn-small.btn-ghost",
+                  { type: "button", onclick: () => openLoginDrawer(nextUnconnected) },
+                  "+其他平台",
+                )
+              : null,
+            has
+              ? h(
+                  "button.btn.btn-small",
+                  { type: "button", id: "home-my-playlists-btn", onclick: () => openSwitchOrMergeDrawer(true) },
+                  "切换歌单",
+                )
+              : null,
+          ),
         ),
       );
     } else if (!has) {
@@ -120,8 +141,8 @@ export function mountOrganize(ctx, root, { importer }) {
       accountSlot.append(
         h(
           "section.card.login-card",
-          h("h2.login-title", "登录网易云"),
-          h("p.hint", "扫码登录后可以直接勾选自己的歌单整理，并把分好类的歌单写进账号。"),
+          h("h2.login-title", "扫码登录音乐账号"),
+          h("p.hint", "支持网易云、QQ 音乐、酷狗音乐扫码登录；登录后可直接勾选自己的歌单整理，也能跨平台合并去重并写回账号。"),
           inlineLogin.el,
         ),
       );
@@ -129,36 +150,39 @@ export function mountOrganize(ctx, root, { importer }) {
       accountSlot.append(
         h(
           "div.account-strip",
-          h("div.account-strip-main", h("div.account-name", "还没登录"), h("div.muted", "登录后可以把歌单直接写进账号")),
-          h("button.btn.btn-small.btn-primary", { type: "button", id: "home-login-btn", onclick: openLoginDrawer }, "扫码登录"),
+          h("div.account-strip-main", h("div.account-name", "还没登录"), h("div.muted", "支持网易云、QQ 音乐、酷狗扫码登录，把歌单直接写回账号")),
+          h("button.btn.btn-small.btn-primary", { type: "button", id: "home-login-btn", onclick: () => openLoginDrawer() }, "扫码登录"),
         ),
       );
     }
   }
 
   function openSwitchOrMergeDrawer(defaultReplace = true) {
-    if (ctx.session) {
+    if (getLoggedPlatforms().length > 0) {
       openMyPlaylistsDrawer(ctx, { importer, allowReplace: true, defaultReplace });
     } else {
       openLinkImportDrawer(ctx, { importer, allowReplace: true, defaultReplace });
     }
   }
 
-  // ---------- 当前源歌单展示与单歌单秒切 ----------
+  // ---------- 当前源歌单展示、按平台筛选与单歌单秒切 ----------
   function renderSources() {
     clear(sourceSlot);
     if (!ctx.ws.songs.length) return;
     const sources = ctx.sourcesWithCounts ? ctx.sourcesWithCounts() : ctx.ws.sources || [];
     if (!sources.length) return;
+    const platCounts = ctx.platformsWithCounts ? ctx.platformsWithCounts() : [];
 
     if (sources.length === 1) {
       const only = sources[0];
+      const platMeta = platformInfo(only.platform || "netease");
       sourceSlot.append(
         h(
           "div.source-bar",
           h(
             "div.source-single",
             h("span.source-label", "当前歌单"),
+            only.platform && only.platform !== "netease" ? h("span.pill.pill-plat", platMeta.short) : null,
             h("span.source-name", only.name),
             h("span.muted.source-count", `${ctx.ws.songs.length} 首`),
           ),
@@ -172,17 +196,23 @@ export function mountOrganize(ctx, root, { importer }) {
       return;
     }
 
-    // 多歌单已合并：支持在「全部合并」与任意「单个源歌单」之间一键秒切
-    const pills = [
-      { id: "all", name: "全部合并", count: ctx.ws.songs.length },
-      ...sources.map((s) => ({ id: String(s.id), name: s.name, count: s.count ?? s.trackCount ?? 0 })),
-    ];
+    // 多歌单已合并：支持在「全部合并」「按平台单独看」与「单个源歌单」之间一键秒切
+    const pills = [{ id: "all", name: "全部合并", count: ctx.ws.songs.length, isPlat: false }];
+    if (platCounts.length > 1) {
+      for (const pc of platCounts) {
+        pills.push({ id: `plat:${pc.platform}`, name: `仅${pc.short}`, count: pc.count, isPlat: true });
+      }
+    }
+    for (const s of sources) {
+      const prefix = platCounts.length > 1 && s.platform ? `${platformInfo(s.platform).short}·` : "";
+      pills.push({ id: String(s.id), name: `${prefix}${s.name}`, count: s.count ?? s.trackCount ?? 0, isPlat: false });
+    }
     sourceSlot.append(
       h(
         "div.source-switcher",
         h(
           "div.source-switcher-head",
-          h("span.source-label", "查看范围（点歌单名可单独查看）"),
+          h("span.source-label", platCounts.length > 1 ? "查看范围（可按平台或单歌单切换）" : "查看范围（点歌单名可单独查看）"),
           h(
             "div.source-actions",
             h("button.link-btn", { type: "button", onclick: () => openSwitchOrMergeDrawer(true) }, "换歌单"),
@@ -199,7 +229,7 @@ export function mountOrganize(ctx, root, { importer }) {
               {
                 type: "button",
                 role: "tab",
-                class: on ? "is-active" : "",
+                class: [on ? "is-active" : "", p.isPlat ? "is-plat" : ""].filter(Boolean).join(" "),
                 "aria-selected": String(on),
                 dataset: { source: p.id },
                 onclick: () => ctx.setActiveSource(p.id),
@@ -217,7 +247,8 @@ export function mountOrganize(ctx, root, { importer }) {
   function renderHero() {
     const has = ctx.ws.songs.length > 0;
     if (!has && collapsed) setCollapsed(false);
-    const stateKey = `${ctx.session ? "in" : "out"}:${has ? "list" : "empty"}`;
+    const loggedPlats = getLoggedPlatforms();
+    const stateKey = `${loggedPlats.join(",")}:${has ? "list" : "empty"}`;
     if (heroState === stateKey) return;
     heroState = stateKey;
     clear(hero);
@@ -226,7 +257,7 @@ export function mountOrganize(ctx, root, { importer }) {
     body.hidden = !has;
     if (has) return;
 
-    if (ctx.session) {
+    if (loggedPlats.length > 0) {
       const picker = createMyPlaylistsPicker(ctx, {
         importer,
         allowReplace: false,
@@ -240,12 +271,12 @@ export function mountOrganize(ctx, root, { importer }) {
             h("h2.hero-title", "我的歌单"),
             h("button.link-btn", { type: "button", id: "home-refresh-playlists-btn", onclick: () => picker.reload() }, "刷新"),
           ),
-          h("p.hero-text", "勾选 1 个单独整理，或勾选多个合并去重。"),
+          h("p.hero-text", "支持单选独立整理，也可跨网易云、QQ 音乐、酷狗勾选多个歌单合并去重。"),
           picker.el,
         ),
         h(
           "div.card.card-flat.sub-entry",
-          h("div.sub-entry-main", h("div.sub-entry-title", "粘贴歌单链接导入"), h("div.muted", "整理其他公开歌单，或手动贴链接")),
+          h("div.sub-entry-main", h("div.sub-entry-title", "粘贴歌单链接导入"), h("div.muted", "支持网易云 / QQ 音乐 / 酷狗公开歌单链接")),
           h(
             "button.btn.btn-small",
             { type: "button", id: "open-link-import-btn", onclick: () => openLinkImportDrawer(ctx, { importer, allowReplace: false }) },
@@ -257,7 +288,7 @@ export function mountOrganize(ctx, root, { importer }) {
       hero.append(
         h(
           "div.card.card-flat.sub-entry",
-          h("div.sub-entry-main", h("div.sub-entry-title", "暂不登录，粘贴公开歌单链接"), h("div.muted", "不登录也能体验自动分类和筛选")),
+          h("div.sub-entry-main", h("div.sub-entry-title", "暂不登录，粘贴公开歌单链接"), h("div.muted", "支持网易云、QQ 音乐、酷狗公开歌单链接，不登录也能自动分类")),
           h(
             "button.btn.btn-small",
             { type: "button", id: "open-link-import-btn", onclick: () => openLinkImportDrawer(ctx, { importer, allowReplace: false }) },
@@ -276,8 +307,10 @@ export function mountOrganize(ctx, root, { importer }) {
     if (st.phase === "done" && !st.failed && pending === 0) {
       const cov = ctx.refineCoverage();
       const extra = cov.aiDone ? ` · AI 已复核 ${cov.aiDone} 首` : cov.pending ? ` · 待复核 ${cov.pending} 首` : "";
+      const hasNetease = ctx.ws.songs.some((s) => inferSongPlatform(s) === "netease");
+      const prefix = hasNetease ? "官方百科已补全" : "平台标签已就绪";
       progressSlot.append(
-        h("div.wiki-mini", h("span.wiki-mini-text", `官方百科已补全 · 已细分 ${cov.subgenreDone} / ${cov.total} 首${extra}`)),
+        h("div.wiki-mini", h("span.wiki-mini-text", `${prefix} · 已细分 ${cov.subgenreDone} / ${cov.total} 首${extra}`)),
       );
       return;
     }
@@ -571,6 +604,10 @@ export function mountOrganize(ctx, root, { importer }) {
     renderList();
   });
   ctx.bus.on("session", () => {
+    renderAccount();
+    renderHero();
+  });
+  ctx.bus.on("platform", () => {
     renderAccount();
     renderHero();
   });

@@ -1,6 +1,6 @@
-// 导入流程：拉歌单、分类、分批补全官方百科并持续重算分类。
-// 支持暂停、继续、断点续做（进度来自「哪些歌还没有百科」，天然可恢复）。
+// 导入流程：支持网易云 / QQ 音乐 / 酷狗音乐多平台拉取、跨平台同名曲目自动去重、官方百科补全与持续重算分类。
 import { chunk } from "../sync-plan.js";
+import { inferPlatformFromId, inferSongPlatform, makeTrackFingerprint, normalizeEntityId, normalizePlatform, platformInfo } from "../platforms.js";
 import { sleep, throttle } from "./dom.js";
 
 export const WIKI_BATCH = 20;
@@ -14,6 +14,18 @@ export function isProtectedEntry(entry) {
   return !!entry.locked || ["agent", "unlocked", "manual_draft", "manual"].includes(src) || src.startsWith("llm:");
 }
 
+function buildSongRef(song, plat) {
+  const ref = { id: normalizeEntityId(song.id), raw_id: String(song.raw_id || song.id) };
+  if (song.qq_mid) ref.qq_mid = song.qq_mid;
+  if (song.qq_type !== undefined) ref.qq_type = song.qq_type;
+  if (song.kg_album_id !== undefined) ref.kg_album_id = song.kg_album_id;
+  if (song.kg_mixsongid !== undefined) ref.kg_mixsongid = song.kg_mixsongid;
+  if (song.kg_fileid !== undefined) ref.kg_fileid = song.kg_fileid;
+  if (song.name) ref.name = song.name;
+  ref.platform = plat;
+  return ref;
+}
+
 export function createImporter(ctx) {
   const { E, store, client, bus } = ctx;
   const st = ctx.importState;
@@ -22,8 +34,17 @@ export function createImporter(ctx) {
 
   const emit = () => bus.emit("import", st);
 
+  /** 仅网易云原生曲目（或已关联到网易云 ID 的曲目）走 /v1/wiki 官方音乐百科接口。 */
   function pendingIds() {
-    return ctx.ws.songs.map((s) => Number(s.id)).filter((id) => !(String(id) in ctx.wiki));
+    const out = [];
+    for (const s of ctx.ws.songs) {
+      const key = String(s.id);
+      if (key in ctx.wiki) continue;
+      if (inferSongPlatform(s) === "netease" && /^\d+$/.test(key)) {
+        out.push(Number(key));
+      }
+    }
+    return out;
   }
 
   function refreshCounts() {
@@ -57,25 +78,44 @@ export function createImporter(ctx) {
     reclassifyQueue = [];
     return out;
   }
-  // 节流函数只保留最后一次参数，所以待重算的歌曲 ID 放在队列里，触发时一次取走
   const scheduleReclassify = throttle(() => reclassify(takeQueue()), 700);
 
   /**
-   * 添加一个或多个歌单。replace=true 时先清空当前歌单与分类（百科缓存保留，它和用户无关）。
-   * 返回 { added, errors:[{id, message}] }
+   * 添加一个或多个歌单（支持传入 ID 数组或 `[{ platform, id }]` 混合平台条目）。
+   * replace=true 时先清空当前歌单与分类（百科缓存保留）。
    */
-  async function addPlaylists(ids, { replace = false, onStep = () => {} } = {}) {
+  async function addPlaylists(entriesOrIds, { replace = false, defaultPlatform = "", onStep = () => {} } = {}) {
     if (st.running) pause();
+    const fallbackPlat = normalizePlatform(defaultPlatform || ctx.activePlatform || "netease");
+    const specs = (entriesOrIds || []).map((item) => {
+      if (item && typeof item === "object" && item.id !== undefined) {
+        return { platform: normalizePlatform(item.platform || inferPlatformFromId(item.id, fallbackPlat)), id: item.id };
+      }
+      const plat = inferPlatformFromId(item, fallbackPlat);
+      return { platform: plat, id: item };
+    });
+
     const fetched = [];
     const errors = [];
-    for (let i = 0; i < ids.length; i += 1) {
-      onStep({ index: i + 1, count: ids.length, id: ids[i] });
+    for (let i = 0; i < specs.length; i += 1) {
+      const spec = specs[i];
+      onStep({ index: i + 1, count: specs.length, id: spec.id, platform: spec.platform });
       try {
-        const data = await client.getPlaylist(ids[i]);
+        const reqOpts = spec.platform !== "netease" ? { platform: spec.platform } : undefined;
+        const data = await client.getPlaylist(spec.id, reqOpts);
         if (!data || !Array.isArray(data.songs) || !data.songs.length) throw new Error("歌单里没有歌曲");
-        fetched.push({ id: String(ids[i]), name: data.name || `歌单 ${ids[i]}`, songs: data.songs });
+        const canonicalPlId = String(data.playlist_id ?? spec.id);
+        const sourceId = spec.platform !== "netease" && !canonicalPlId.startsWith(`${spec.platform}:`)
+          ? `${spec.platform}:${canonicalPlId}`
+          : canonicalPlId;
+        fetched.push({
+          id: sourceId,
+          platform: spec.platform,
+          name: data.name || `${platformInfo(spec.platform).short}歌单`,
+          songs: data.songs,
+        });
       } catch (err) {
-        errors.push({ id: ids[i], message: (err && err.message) || "读取失败", code: err && err.code });
+        errors.push({ id: spec.id, platform: spec.platform, message: (err && err.message) || "读取失败", code: err && err.code });
       }
     }
     if (!fetched.length) return { added: 0, errors };
@@ -88,40 +128,116 @@ export function createImporter(ctx) {
     if (!ctx.ws.sourceSongIds || typeof ctx.ws.sourceSongIds !== "object") {
       ctx.ws.sourceSongIds = {};
     }
-    const known = new Set(ctx.ws.songs.map((s) => Number(s.id)));
+
+    const byId = new Map();
+    const byFp = new Map();
+    for (const existing of ctx.ws.songs) {
+      const key = String(existing.id);
+      byId.set(key, existing);
+      const fp = makeTrackFingerprint(existing.name, existing.artists);
+      if (fp && !byFp.has(fp)) byFp.set(fp, existing);
+    }
+
     let added = 0;
     let dedupSkipped = Number(ctx.ws.dedupRemovedCount || 0);
+    const seededWikis = {};
+
     for (const pl of fetched) {
-      ctx.ws.sources = ctx.ws.sources.filter((s) => s.id !== pl.id);
-      ctx.ws.sources.push({ id: pl.id, name: pl.name, trackCount: pl.songs.length, addedAt: Date.now() });
+      ctx.ws.sources = ctx.ws.sources.filter((s) => String(s.id) !== String(pl.id));
+      ctx.ws.sources.push({
+        id: String(pl.id),
+        platform: pl.platform,
+        name: pl.name,
+        trackCount: pl.songs.length,
+        addedAt: Date.now(),
+      });
       const plSongIds = [];
       const seenInPl = new Set();
-      for (const song of pl.songs) {
-        const sid = Number(song.id);
-        if (!seenInPl.has(sid)) {
-          seenInPl.add(sid);
-          plSongIds.push(sid);
+
+      for (const rawSong of pl.songs) {
+        const songPlat = normalizePlatform(rawSong.platform || pl.platform);
+        const normSid = normalizeEntityId(rawSong.id);
+        const key = String(normSid);
+        const fp = makeTrackFingerprint(rawSong.name, rawSong.artists);
+
+        // 1) 同平台同 ID 命中，或跨平台同名+同主歌手指纹命中
+        let targetSong = byId.get(key);
+        if (!targetSong && fp && byFp.has(fp)) {
+          const cand = byFp.get(fp);
+          if (inferSongPlatform(cand) !== songPlat) {
+            targetSong = cand;
+          }
         }
-        const key = String(sid);
-        const from = ctx.ws.fromPlaylists[key] || (ctx.ws.fromPlaylists[key] = []);
-        const existedInOther = known.has(sid) && !from.includes(pl.name);
-        if (!from.includes(pl.name)) from.push(pl.name);
-        if (known.has(sid)) {
-          if (existedInOther) dedupSkipped += 1;
+
+        if (targetSong) {
+          const targetId = normalizeEntityId(targetSong.id);
+          const targetKey = String(targetId);
+          if (!seenInPl.has(targetKey)) {
+            seenInPl.add(targetKey);
+            plSongIds.push(targetId);
+          }
+          // 合并跨平台引用
+          const prevPlats = Array.isArray(targetSong.platforms) && targetSong.platforms.length
+            ? targetSong.platforms
+            : [inferSongPlatform(targetSong)];
+          if (!prevPlats.includes(songPlat)) {
+            targetSong.platforms = [...prevPlats, songPlat];
+          }
+          if (!targetSong.platform_refs || typeof targetSong.platform_refs !== "object") {
+            targetSong.platform_refs = { [inferSongPlatform(targetSong)]: buildSongRef(targetSong, inferSongPlatform(targetSong)) };
+          }
+          if (!targetSong.platform_refs[songPlat]) {
+            targetSong.platform_refs[songPlat] = buildSongRef(rawSong, songPlat);
+          }
+
+          const from = ctx.ws.fromPlaylists[targetKey] || (ctx.ws.fromPlaylists[targetKey] = []);
+          const existedInOther = !from.includes(pl.name);
+          if (existedInOther) {
+            from.push(pl.name);
+            dedupSkipped += 1;
+          }
           continue;
         }
-        known.add(sid);
+
+        // 2) 全新曲目入库
+        const song = {
+          ...rawSong,
+          id: normSid,
+          platform: songPlat,
+          platforms: [songPlat],
+          platform_refs: { [songPlat]: buildSongRef(rawSong, songPlat) },
+        };
+        if (song.native_wiki && typeof song.native_wiki === "object" && !(key in ctx.wiki)) {
+          ctx.wiki[key] = song.native_wiki;
+          seededWikis[key] = song.native_wiki;
+        } else if (songPlat !== "netease" && !(key in ctx.wiki)) {
+          // 非网易云且无原生百科时写入空标记，避免百科进度条永远卡在未完成
+          ctx.wiki[key] = { empty: true };
+          seededWikis[key] = { empty: true };
+        }
+
+        if (!seenInPl.has(key)) {
+          seenInPl.add(key);
+          plSongIds.push(normSid);
+        }
+        ctx.ws.fromPlaylists[key] = [pl.name];
+        byId.set(key, song);
+        if (fp && !byFp.has(fp)) byFp.set(fp, song);
         ctx.ws.songs.push(song);
         added += 1;
       }
       ctx.ws.sourceSongIds[String(pl.id)] = plSongIds;
     }
+
+    if (Object.keys(seededWikis).length) {
+      await store.putMany("wiki", seededWikis);
+    }
+
     ctx.ws.dedupRemovedCount = dedupSkipped;
     ctx.ws.importStatus = "running";
-    // 切换或合并后重置回查看本次全量曲库，用户可在顶部随时点单个源歌单独立查看
     ctx.activeSourceId = "all";
     await ctx.setSetting("activeSourceId", "all");
-    // 先用规则分类让界面立刻有结果，随后百科补全会持续修正
+
     const merged = E.engine.classifyAll(ctx.ws.songs, ctx.cls, ctx.wiki, ctx.bucketsConfig());
     const changed = Object.keys(merged).filter((k) => merged[k] !== ctx.cls[k]);
     ctx.cls = merged;
@@ -141,7 +257,6 @@ export function createImporter(ctx) {
     if (abort) abort.abort();
   }
 
-  /** 开始或继续补全百科。返回在本轮结束（完成、暂停或出错）时 resolve 的 Promise。 */
   async function startEnrich() {
     if (st.running) return;
     const pending = pendingIds();
@@ -150,6 +265,8 @@ export function createImporter(ctx) {
     st.failed = 0;
     if (!pending.length) {
       st.phase = "done";
+      ctx.ws.importStatus = "done";
+      await ctx.saveWorkspace();
       emit();
       return;
     }
@@ -170,7 +287,7 @@ export function createImporter(ctx) {
       try {
         const data = await client.getWiki(batch.ids, { retries: 0, signal: abort.signal });
         const items = (data && data.items) || {};
-        if (!ctx.ws.songs.length) return; // 本地数据已被清除，丢弃迟到的结果
+        if (!ctx.ws.songs.length) return;
         const got = {};
         const missing = [];
         for (const id of batch.ids) {
@@ -181,7 +298,7 @@ export function createImporter(ctx) {
         if (Object.keys(got).length) {
           Object.assign(ctx.wiki, got);
           await store.putMany("wiki", got);
-          reclassifyQueue.push(...Object.keys(got).map(Number));
+          reclassifyQueue.push(...Object.keys(got));
           consecutiveFails = 0;
         }
         refreshCounts();
@@ -216,7 +333,6 @@ export function createImporter(ctx) {
       while (!st.paused && token === runToken) {
         const batch = queue.shift();
         if (!batch) {
-          // 其他 worker 可能正在重试，稍等一下看有没有新活
           await sleep(120);
           if (!queue.length) return;
           continue;
@@ -249,7 +365,6 @@ export function createImporter(ctx) {
     pause,
     pendingCount: () => pendingIds().length,
     refreshCounts,
-    /** 启动时恢复：上次没做完就接着做。 */
     resumeIfNeeded() {
       refreshCounts();
       if (!ctx.ws.songs.length) return;

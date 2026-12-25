@@ -1,10 +1,12 @@
-// 「我的」标签：账号、我的歌单导入、中转设置、本地数据。登录入口在首页。
+// 「我的」标签：多平台账号管理、我的歌单导入、中转设置、本地数据。
 import { h, clear, toast } from "./dom.js";
-import { confirmDrawer } from "./drawer.js";
+import { confirmDrawer, openDrawer } from "./drawer.js";
+import { PLATFORM_ORDER, platformInfo } from "../platforms.js";
+import { createLoginPanels } from "./login-panels.js";
 import { openMyPlaylistsDrawer } from "./my-playlists.js";
 import { privacyCard } from "./privacy.js";
 
-export const APP_VERSION = "2.3.0";
+export const APP_VERSION = "2.4.0";
 
 export function avatar(account) {
   const letter = ((account && account.nickname) || "?").slice(0, 1);
@@ -19,32 +21,64 @@ export function mountMe(ctx, root, { importer, goTab }) {
   const content = h("div.me-content");
   root.append(h("header.page-head", h("h1", "我的")), content);
 
+  function openPlatformLogin(plat) {
+    let lp = null;
+    const d = openDrawer({ title: `扫码登录${platformInfo(plat).short}`, tall: true, onClose: () => lp && lp.stop() });
+    lp = createLoginPanels(ctx, { initialPlatform: plat, onLoggedIn: () => d.close() });
+    d.body.append(lp.el);
+  }
+
   function accountSection() {
-    if (!ctx.session) {
+    const loggedPlats = ctx.loggedInPlatforms ? ctx.loggedInPlatforms() : ctx.session ? ["netease"] : [];
+    const rows = PLATFORM_ORDER.map((p) => {
+      const pInf = platformInfo(p);
+      const sess = ctx.getSession ? ctx.getSession(p) : p === "netease" ? ctx.session : null;
+      if (!sess || !sess.cookie) {
+        return h(
+          "div.plat-account-row",
+          h("div.plat-account-main", h("span.plat-name", pInf.name), h("span.muted", "未登录")),
+          h("button.btn.btn-small.btn-primary", { type: "button", onclick: () => openPlatformLogin(p) }, "扫码登录"),
+        );
+      }
+      const acc = sess.account || {};
       return h(
-        "section.card",
-        h("h3.section-title", "还没有登录"),
-        h("p.hint", "登录入口在首页。登录后可以直接把分好类的歌单写进你的账号，也能读取私密歌单。不登录也能整理、筛选和复制文本。"),
-        h("button.btn.btn-primary.btn-block", { type: "button", id: "go-login-btn", onclick: () => goTab("organize") }, "去首页扫码登录"),
+        "div.plat-account-row",
+        avatar(acc),
+        h(
+          "div.plat-account-main",
+          h("span.plat-name", `${pInf.short} · ${acc.nickname || "已登录"}`),
+          h("span.muted", acc.user_id ? `ID ${acc.user_id}` : "已连接"),
+        ),
+        h(
+          "button.btn.btn-small",
+          { type: "button", onclick: () => logout(p) },
+          "退出",
+        ),
       );
-    }
-    const acc = ctx.session.account || {};
+    });
+
     return h(
       "section.card",
-      h("div.account", avatar(acc), h("div.account-main", h("div.account-name", acc.nickname || "已登录"), h("div.muted", acc.user_id ? `ID ${acc.user_id}` : ""))),
-      h(
-        "div.btn-row",
-        h("button.btn.btn-primary.btn-block", { type: "button", id: "my-playlists-btn", onclick: openMyPlaylists }, "导入我的歌单"),
-        h("button.btn.btn-block", { type: "button", id: "logout-btn", onclick: logout }, "退出登录"),
-      ),
+      h("h3.section-title", "已连接的音乐平台"),
+      h("p.hint", "可以同时登录网易云、QQ 音乐、酷狗音乐，跨平台合并红心歌单或跨平台写回。"),
+      h("div.stack-tight", rows),
+      loggedPlats.length
+        ? h("button.btn.btn-primary.btn-block", { type: "button", id: "my-playlists-btn", onclick: openMyPlaylists }, "选择 / 跨平台合并我的歌单")
+        : null,
     );
   }
 
-  async function logout() {
-    const ok = await confirmDrawer({ title: "退出登录", message: "退出后，本机保存的登录凭证会被清除。歌单和分类结果不受影响。", okText: "退出登录", danger: true });
+  async function logout(plat) {
+    const pInf = platformInfo(plat);
+    const ok = await confirmDrawer({
+      title: `退出${pInf.short}`,
+      message: `退出后，本机保存的${pInf.short}登录凭证会被清除。已导入的歌单和分类结果不受影响。`,
+      okText: "退出登录",
+      danger: true,
+    });
     if (!ok) return;
-    await ctx.clearSession();
-    toast("已退出登录，本机凭证已清除");
+    await ctx.clearPlatformSession(plat);
+    toast(`已退出${pInf.short}，本机凭证已清除`);
   }
 
   function openMyPlaylists() {
@@ -122,7 +156,7 @@ export function mountMe(ctx, root, { importer, goTab }) {
     return h(
       "section.card",
       h("h3.section-title", "本地数据"),
-      h("p.hint", songs ? `手机里存着 ${songs} 首歌、${wikis} 条官方百科，以及你手动改过的分类。` : "目前没有保存任何歌单。"),
+      h("p.hint", songs ? `手机里存着 ${songs} 首歌、${wikis} 条百科记录，以及你手动改过的分类。` : "目前没有保存任何歌单。"),
       ctx.store.mode === "memory" ? h("div.notice.notice-warn", ctx.store.warning) : null,
       h(
         "button.btn.btn-block.btn-danger-line",
@@ -132,7 +166,7 @@ export function mountMe(ctx, root, { importer, goTab }) {
           onclick: async () => {
             const ok = await confirmDrawer({
               title: "清除本地数据",
-              message: "会清掉这台手机上保存的歌单、分类结果、百科缓存、设置和登录凭证，清除后不能恢复。确定吗？",
+              message: "会清掉这台手机上保存的歌单、分类结果、百科缓存、设置和所有平台登录凭证，清除后不能恢复。确定吗？",
               okText: "全部清除",
               danger: true,
             });
@@ -149,14 +183,16 @@ export function mountMe(ctx, root, { importer, goTab }) {
     );
   }
 
-  ctx.openMyPlaylists = openMyPlaylists; // 首页的账号条也要用
+  ctx.openMyPlaylists = openMyPlaylists;
 
   function render() {
     clear(content);
-    content.append(privacyCard({ compact: !!ctx.session }), accountSection(), relaySection(), deploySection(), dataSection());
+    const anyLogged = (ctx.loggedInPlatforms ? ctx.loggedInPlatforms().length : ctx.session ? 1 : 0) > 0;
+    content.append(privacyCard({ compact: anyLogged }), accountSection(), relaySection(), deploySection(), dataSection());
   }
 
   ctx.bus.on("session", render);
+  ctx.bus.on("platform", render);
   ctx.bus.on("settings", (k) => {
     if (k === "*") render();
   });

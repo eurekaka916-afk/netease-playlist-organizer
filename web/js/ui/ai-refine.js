@@ -70,10 +70,11 @@ export function parseAiResponse(raw) {
     if (!line) continue;
     const parts = line.split(/[,，|\t]+/).map((p) => p.trim()).filter(Boolean);
     if (parts.length < 4) continue;
-    const idNum = Number(parts[0]);
-    if (!Number.isFinite(idNum) || idNum <= 0) continue;
+    const rawIdTok = parts[0];
+    const idVal = /^\d{1,16}$/.test(rawIdTok) ? Number(rawIdTok) : /^(?:qq|kugou):[A-Za-z0-9_]+$/i.test(rawIdTok) ? rawIdTok : null;
+    if (idVal === null || (typeof idVal === "number" && idVal <= 0)) continue;
     rows.push({
-      id: idNum,
+      id: idVal,
       language: parts[1],
       mood: parts[2],
       genre: parts[3],
@@ -118,13 +119,14 @@ function applyParsedRows(ctx, rows) {
   const now = Math.floor(Date.now() / 1000);
 
   for (const row of rows) {
-    const idNum = Number(row && (row.id ?? row.song_id));
-    if (!idNum || !ctx.songById.has(idNum)) continue;
-    const key = String(idNum);
+    const rawId = row && (row.id ?? row.song_id);
+    if (rawId === undefined || rawId === null || rawId === "") continue;
+    const key = String(rawId).trim();
+    if (!ctx.songById.has(key)) continue;
     const prev = nextCls[key] || {};
     if (prev.locked) continue;
-    const song = ctx.songById.get(idNum);
-    const item = ctx.itemById.get(idNum) || {};
+    const song = ctx.songById.get(key);
+    const item = ctx.itemById.get(key) || {};
     const language = validLangs.has(row.language) ? row.language : item.language || prev.language || "国语";
     const mood = validMoods.has(row.mood) ? row.mood : item.mood || prev.mood || "温暖抒情";
     const genre = validGenres.has(row.genre) ? row.genre : item.genre || prev.genre || "流行";

@@ -300,14 +300,23 @@ export function mountInsights(ctx, root, { goTab }) {
     try {
       const freshMap = new Map();
       for (const src of sources) {
-        const data = await ctx.client.getPlaylist(src.id);
+        const plat = src.platform || (String(src.id).startsWith("qq:") ? "qq" : String(src.id).startsWith("kugou:") ? "kugou" : "netease");
+        const data = await ctx.client.getPlaylist(src.id, plat !== "netease" ? { platform: plat } : undefined);
         for (const s of (data && data.songs) || []) {
-          freshMap.set(Number(s.id), { fee: s.fee, playable: s.playable });
+          freshMap.set(String(s.id), { fee: s.fee, playable: s.playable });
         }
       }
       let updated = 0;
       for (const song of ctx.ws.songs) {
-        const info = freshMap.get(Number(song.id));
+        let info = freshMap.get(String(song.id));
+        if (!info && song.platform_refs && typeof song.platform_refs === "object") {
+          for (const ref of Object.values(song.platform_refs)) {
+            if (ref && ref.id !== undefined && freshMap.has(String(ref.id))) {
+              info = freshMap.get(String(ref.id));
+              if (info && info.playable === "ok") break;
+            }
+          }
+        }
         if (info) {
           song.fee = info.fee;
           song.playable = info.playable;
@@ -346,7 +355,7 @@ export function mountInsights(ctx, root, { goTab }) {
     const kpiGrid = h(
       "div.kpi-grid",
       h("div.kpi-card", h("div.kpi-label", "变灰无版权"), h("div.kpi-val.is-brand", `${rep.grey_count}`), h("div.kpi-sub", "暂时无法播放")),
-      h("div.kpi-card", h("div.kpi-label", "VIP 曲目"), h("div.kpi-val", `${rep.vip_count}`), h("div.kpi-sub", "需黑胶会员完整听")),
+      h("div.kpi-card", h("div.kpi-label", "VIP 曲目"), h("div.kpi-val", `${rep.vip_count}`), h("div.kpi-sub", "需平台会员完整听")),
       h("div.kpi-card", h("div.kpi-label", "同曲多版本"), h("div.kpi-val", `${rep.dup_group_count} 组`), h("div.kpi-sub", `约多出 ${rep.dup_extra_count} 首`)),
       h("div.kpi-card", h("div.kpi-label", "多歌单去重"), h("div.kpi-val", `${rep.dedup_removed_count}`), h("div.kpi-sub", "合并导入时已剔除")),
     );

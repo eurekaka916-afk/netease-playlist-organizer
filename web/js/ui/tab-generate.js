@@ -1,6 +1,7 @@
 // 「生成歌单」标签：勾选大类、自定义命名、写入选项，点「预览并生成」进入写入流程。
-import { h, clear, toast } from "./dom.js";
+import { h, clear, copyText, toast } from "./dom.js";
 import { validateTargetNames, MODE_COPY, MODE_REPLACE } from "../sync-plan.js";
+import { PLATFORM_ORDER, buildAppImportPlainText, normalizePlatform, platformInfo } from "../platforms.js";
 import { DEFAULT_SYNC_OPTIONS } from "./context.js";
 import { openSyncFlow } from "./sync-ui.js";
 
@@ -49,17 +50,23 @@ export function mountGenerate(ctx, root, { goTab }) {
     const list = bucketsWithCounts();
     if (!selected) selected = new Set(list.filter((b) => b.count > 0).map((b) => b.id));
     const opt = options();
+    const targetPlat = normalizePlatform(opt.targetPlatform || ctx.activePlatform || "netease");
+    const targetSess = ctx.getSession ? ctx.getSession(targetPlat) : ctx.session;
 
     const activeSrc =
-      ctx.activeSourceId && ctx.activeSourceId !== "all" && (ctx.ws.sources || []).length > 1
-        ? (ctx.ws.sources || []).find((s) => String(s.id) === String(ctx.activeSourceId))
+      ctx.activeSourceId && ctx.activeSourceId !== "all"
+        ? String(ctx.activeSourceId).startsWith("plat:")
+          ? { name: `${platformInfo(String(ctx.activeSourceId).slice(5)).short}全部曲目` }
+          : (ctx.ws.sources || []).length > 1
+            ? (ctx.ws.sources || []).find((s) => String(s.id) === String(ctx.activeSourceId))
+            : null
         : null;
 
     if (activeSrc) {
       content.append(
         h(
           "div.notice.notice-info.gen-scope-notice",
-          `当前仅针对单歌单「${activeSrc.name}」（共 ${ctx.items.length} 首）生成分类歌单；如需合并全部已导入歌单，可在「整理」页切回「全部合并」。`,
+          `当前仅针对「${activeSrc.name}」（共 ${ctx.items.length} 首）生成分类歌单；如需合并全部已导入歌单，可在「整理」页切回「全部合并」。`,
         ),
       );
     }
@@ -67,6 +74,34 @@ export function mountGenerate(ctx, root, { goTab }) {
     content.append(
       h(
         "section.card",
+        h("h3.section-title", "写入到哪个音乐平台"),
+        h(
+          "div.seg.seg-wide",
+          { role: "group", "aria-label": "目标音乐平台" },
+          PLATFORM_ORDER.map((p) => {
+            const pInf = platformInfo(p);
+            const logged = Boolean(ctx.getSession && ctx.getSession(p));
+            return h(
+              "button",
+              {
+                type: "button",
+                class: targetPlat === p ? "is-on" : "",
+                "aria-pressed": String(targetPlat === p),
+                onclick: () => {
+                  saveOptions({ targetPlatform: p });
+                  render();
+                },
+              },
+              logged ? `${pInf.short} · 已登` : pInf.short,
+            );
+          }),
+        ),
+        h(
+          "p.hint",
+          targetSess
+            ? `已连接${platformInfo(targetPlat).short}（${(targetSess.account && targetSess.account.nickname) || "已登录"}）。如果列表里混有其他平台的歌，写入前会自动在${platformInfo(targetPlat).short}匹配同名曲目。`
+            : `当前还没登录${platformInfo(targetPlat).short}，点下方「预览并生成」可以直接一键复制纯文本去 ${platformInfo(targetPlat).appName} 文字导入，或去首页扫码登录。`,
+        ),
         h("h3.section-title", "更新方式"),
         h(
           "div.seg.seg-wide",
@@ -127,6 +162,28 @@ export function mountGenerate(ctx, root, { goTab }) {
     }
     content.append(rows, h("p.hint.pad-x", "歌单名留空就用大类名。"));
 
+    const copyPlainBtn = h(
+      "button.btn.btn-small",
+      {
+        type: "button",
+        id: "gen-copy-text",
+        onclick: async () => {
+          const targets = collectTargets().filter((t) => t.items.length);
+          if (!targets.length) {
+            toast("请先勾选至少一个有歌的分类。", { kind: "warn" });
+            return;
+          }
+          const plain = buildAppImportPlainText(targets);
+          const ok = await copyText(plain);
+          const tp = normalizePlatform(options().targetPlatform || ctx.activePlatform || "netease");
+          toast(ok ? `已复制 ${plain.split("\n").filter(Boolean).length} 首，${platformInfo(tp).textImportTip}` : "复制失败", {
+            kind: ok ? "info" : "error",
+            ms: 5000,
+          });
+        },
+      },
+      "复制文本",
+    );
     const countText = h("span.bar-count");
     const goBtn = h("button.btn.btn-primary", { type: "button", id: "gen-preview-btn", onclick: start }, "预览并生成");
     bar.append(
@@ -134,6 +191,7 @@ export function mountGenerate(ctx, root, { goTab }) {
         "div.bar-left",
         h("button.btn.btn-small", { type: "button", id: "gen-all", onclick: () => (list.forEach((b) => b.count && selected.add(b.id)), render()) }, "全选"),
         h("button.btn.btn-small", { type: "button", id: "gen-none", onclick: () => (selected.clear(), render()) }, "全不选"),
+        copyPlainBtn,
       ),
       countText,
       goBtn,
@@ -162,8 +220,11 @@ export function mountGenerate(ctx, root, { goTab }) {
   }
 
   function start() {
+    const opt = options();
+    const targetPlat = normalizePlatform(opt.targetPlatform || ctx.activePlatform || "netease");
+    const targetSess = ctx.getSession ? ctx.getSession(targetPlat) : ctx.session;
     const targets = collectTargets();
-    errors = validateTargetNames(targets, { account: ctx.session && ctx.session.account });
+    errors = validateTargetNames(targets, { account: targetSess && targetSess.account });
     if (Object.keys(errors).length) {
       for (const [k, msg] of Object.entries(errors)) {
         const input = nameInputs.get(k);
@@ -178,7 +239,7 @@ export function mountGenerate(ctx, root, { goTab }) {
       toast("选中的歌单里没有可写入的歌。", { kind: "error" });
       return;
     }
-    openSyncFlow(ctx, { targets: targets.filter((t) => t.ids.length), options: options(), goTab });
+    openSyncFlow(ctx, { targets: targets.filter((t) => t.ids.length), options: { ...opt, targetPlatform: targetPlat }, goTab });
   }
 
   ctx.bus.on("template", () => {
@@ -191,7 +252,8 @@ export function mountGenerate(ctx, root, { goTab }) {
     if (root.contains(document.activeElement) && document.activeElement.tagName === "INPUT") return;
     render();
   });
-  ctx.bus.on("session", () => {});
+  ctx.bus.on("session", render);
+  ctx.bus.on("platform", render);
   render();
   return { refresh: render };
 }

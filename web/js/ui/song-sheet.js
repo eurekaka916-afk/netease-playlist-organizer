@@ -54,7 +54,7 @@ export function openSongSheet(ctx, itemId) {
 
   const subtitle = [item.artists, item.album, item.year_int ? `${item.year_int} 年` : ""].filter(Boolean).join(" · ");
   const playableNote =
-    item.playable === "unavailable" ? h("div.notice.notice-warn", "这首歌在网易云里已经变灰，暂时没法播放。") : item.playable === "vip" ? h("div.notice.notice-info", "这首歌需要 VIP。") : null;
+    item.playable === "unavailable" ? h("div.notice.notice-warn", "这首歌在当前平台已经变灰，暂时没法播放。") : item.playable === "vip" ? h("div.notice.notice-info", "这首歌需要 VIP。") : null;
 
   const chips = (list) => (list && list.length ? h("div.chip-line", list.map((t) => h("span.pill", t))) : null);
 
