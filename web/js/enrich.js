@@ -70,8 +70,16 @@ export function buildEnrichedSongs({ songs, classifications, wikiCache, fromPlay
       else conf = "medium";
     }
 
-    return {
-      id: Number(s.id),
+    const rawId = s.id;
+    const normId =
+      typeof rawId === "number"
+        ? rawId
+        : /^\d{1,16}$/.test(String(rawId ?? "").trim())
+          ? Number(String(rawId).trim())
+          : String(rawId ?? "");
+
+    const out = {
+      id: normId,
       order: idx + 1,
       is_dusty: isDusty,
       playable,
@@ -103,5 +111,9 @@ export function buildEnrichedSongs({ songs, classifications, wikiCache, fromPlay
       wiki_tags: wiki ? (wiki.tags || []).slice(0, 5) : [],
       wiki_ost: wiki ? (wiki.ost || []).slice(0, 2) : [],
     };
+    if (s.platform) out.platform = s.platform;
+    if (Array.isArray(s.platforms) && s.platforms.length) out.platforms = s.platforms.slice();
+    if (s.platform_refs && typeof s.platform_refs === "object") out.platform_refs = s.platform_refs;
+    return out;
   });
 }

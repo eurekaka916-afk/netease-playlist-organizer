@@ -9,16 +9,22 @@ export const SPECIAL_TYPE_LIKED = 5;
 export const MODE_COPY = "copy"; // 复制增量：只加不删
 export const MODE_REPLACE = "replace"; // 替换更新：加完再删多余的
 
-/** 红心歌单（specialType 5）。specialType 可能是数字或字符串。 */
+/** 红心/我喜欢默认歌单（specialType 5 或 is_liked 或 QQ dirid=201 / 酷狗 listid=1,2）。 */
 export function isProtectedPlaylist(pl) {
-  return !!pl && Number(pl.specialType) === SPECIAL_TYPE_LIKED;
+  if (!pl) return false;
+  if (Number(pl.specialType) === SPECIAL_TYPE_LIKED || pl.is_liked === true) return true;
+  if (Number(pl.dirid) === 201) return true;
+  if ((pl.platform === "kugou" || String(pl.id || "").startsWith("kugou:")) && (Number(pl.listid) === 1 || Number(pl.listid) === 2)) {
+    return true;
+  }
+  return false;
 }
 
-/** 目标名是否撞上「xxx喜欢的音乐」。 */
+/** 目标名是否撞上各平台的「我喜欢的音乐 / 我喜欢 / 默认收藏」。 */
 export function isLikedMusicName(name, account) {
   const n = String(name || "").trim();
   if (!n) return false;
-  if (/喜欢的音乐$/.test(n)) return true;
+  if (/喜欢的音乐$/.test(n) || n === "我喜欢" || n === "默认收藏") return true;
   const nick = account && account.nickname ? String(account.nickname).trim() : "";
   return !!nick && n === `${nick}喜欢的音乐`;
 }
@@ -29,26 +35,40 @@ export function chunk(list, size = BATCH_SIZE) {
   return out;
 }
 
-function uniqueInts(list) {
+function normTrackOrPid(raw) {
+  if (raw === null || raw === undefined || raw === "") return null;
+  if (typeof raw === "number") return Number.isFinite(raw) ? raw : null;
+  const s = String(raw).trim();
+  if (!s) return null;
+  if (/^\d{1,16}$/.test(s)) {
+    const n = Number(s);
+    return Number.isFinite(n) ? n : null;
+  }
+  return s;
+}
+
+function uniqueTrackIds(list) {
   const seen = new Set();
   const out = [];
   for (const raw of list || []) {
-    const n = Number(raw);
-    if (!Number.isFinite(n) || seen.has(n)) continue;
-    seen.add(n);
-    out.push(n);
+    const v = normTrackOrPid(raw);
+    if (v === null) continue;
+    const key = String(v);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(v);
   }
   return out;
 }
 
 /** 差量：desired 里有而 existing 没有的要加；替换模式下 existing 里多余的要删。 */
 export function diffIds(desired, existing, mode = MODE_COPY) {
-  const want = uniqueInts(desired);
-  const have = uniqueInts(existing);
-  const haveSet = new Set(have);
-  const wantSet = new Set(want);
-  const add = want.filter((id) => !haveSet.has(id));
-  const remove = mode === MODE_REPLACE ? have.filter((id) => !wantSet.has(id)) : [];
+  const want = uniqueTrackIds(desired);
+  const have = uniqueTrackIds(existing);
+  const haveSet = new Set(have.map(String));
+  const wantSet = new Set(want.map(String));
+  const add = want.filter((id) => !haveSet.has(String(id)));
+  const remove = mode === MODE_REPLACE ? have.filter((id) => !wantSet.has(String(id))) : [];
   return { add, remove, keep: want.length - add.length };
 }
 
@@ -103,6 +123,7 @@ export async function buildSyncPlan({
   privacy = true,
   resolutions = {},
   account = null,
+  platform = "",
   signal,
   batchSize = BATCH_SIZE,
 }) {
@@ -110,11 +131,12 @@ export async function buildSyncPlan({
   const firstErr = Object.values(nameErrors)[0];
   if (firstErr) throw new Error(firstErr);
 
+  const reqOpts = platform && platform !== "netease" ? { platform, signal } : { signal };
   const conflicts = new Map(detectConflicts(targets, myPlaylists).map((c) => [c.key, c]));
   const planTargets = [];
   for (const t of targets) {
     const name = String(t.name).trim();
-    const desired = uniqueInts(t.ids);
+    const desired = uniqueTrackIds(t.ids);
     const conflict = conflicts.get(t.key);
     const choice = conflict ? resolutions[t.key] : "create";
     if (conflict && choice !== "create" && choice !== "append") {
@@ -122,11 +144,17 @@ export async function buildSyncPlan({
     }
     let pid = null;
     let existingIds = [];
+    const existingMeta = {};
     if (conflict && choice === "append") {
-      if (isProtectedPlaylist(conflict.existing)) throw new Error("不能写入红心歌单");
-      pid = Number(conflict.existing.id);
-      const res = await client.getPlaylistTracks(pid, { signal });
+      if (isProtectedPlaylist(conflict.existing)) throw new Error("不能写入红心或我喜欢原歌单");
+      pid = normTrackOrPid(conflict.existing.id);
+      const res = await client.getPlaylistTracks(pid, reqOpts);
       existingIds = (res && res.track_ids) || [];
+      if (res && Array.isArray(res.tracks)) {
+        for (const tr of res.tracks) {
+          if (tr && tr.id !== undefined) existingMeta[String(tr.id)] = tr;
+        }
+      }
     }
     const d = diffIds(desired, existingIds, pid ? mode : MODE_COPY);
     planTargets.push({
@@ -140,6 +168,8 @@ export async function buildSyncPlan({
       removeCount: d.remove.length,
       addBatches: makeBatches(d.add, batchSize),
       removeBatches: makeBatches(d.remove, batchSize),
+      trackMetaMap: t.trackMetaMap || null,
+      existingMetaMap: Object.keys(existingMeta).length ? existingMeta : null,
       status: "pending", // pending | running | done | failed | skipped
       error: "",
     });
@@ -148,7 +178,7 @@ export async function buildSyncPlan({
     (acc, t) => ({ add: acc.add + t.addCount, remove: acc.remove + t.removeCount }),
     { add: 0, remove: 0 },
   );
-  return { mode, privacy: !!privacy, targets: planTargets, totals, createdAt: Date.now() };
+  return { mode, privacy: !!privacy, platform: platform || "netease", targets: planTargets, totals, createdAt: Date.now() };
 }
 
 function isFatalForTarget(err) {
@@ -176,6 +206,7 @@ export async function runSync({
   client,
   plan,
   myPlaylists = [],
+  platform = "",
   signal,
   onProgress = () => {},
   sleep = realSleep,
@@ -183,7 +214,9 @@ export async function runSync({
   minIntervalMs = MIN_INTERVAL_MS,
   maxAttempts = 2,
 }) {
-  const protectedIds = new Set(myPlaylists.filter(isProtectedPlaylist).map((p) => Number(p.id)));
+  const plat = platform || (plan && plan.platform) || "";
+  const baseOpts = plat && plat !== "netease" ? { platform: plat, signal } : { signal };
+  const protectedIds = new Set(myPlaylists.filter(isProtectedPlaylist).map((p) => String(normTrackOrPid(p.id))));
   const errors = [];
   let lastAt = -Infinity;
   let canceled = false;
@@ -279,8 +312,8 @@ export async function runSync({
     try {
       if (!target.pid) {
         emit("create", target, 0, target.addBatches.length);
-        const created = await call(() => client.createPlaylist(target.name, plan.privacy, { signal }));
-        target.pid = Number(created.id);
+        const created = await call(() => client.createPlaylist(target.name, plan.privacy, baseOpts));
+        target.pid = normTrackOrPid(created.id);
       }
     } catch (err) {
       if (signal && signal.aborted) {
@@ -295,13 +328,23 @@ export async function runSync({
       emit("create", target, 0, 0, target.error);
       continue;
     }
-    if (protectedIds.has(Number(target.pid))) {
+    if (protectedIds.has(String(normTrackOrPid(target.pid)))) {
       target.status = "failed";
-      target.error = "不能写入红心歌单";
+      target.error = "不能写入红心或我喜欢原歌单";
       errors.push({ target: target.name, message: target.error, code: "PROTECTED_PLAYLIST" });
       continue;
     }
-    const ok = await runBatches(target, target.addBatches, "add", (ids) => client.addTracks(target.pid, ids, { signal }));
+    const lookupMeta = (mapLike, id) => {
+      if (!mapLike) return null;
+      if (mapLike instanceof Map) return mapLike.get(String(id)) || mapLike.get(id) || null;
+      return mapLike[String(id)] || null;
+    };
+    const metaForIds = (mapLike, ids) =>
+      mapLike ? ids.map((id) => lookupMeta(mapLike, id)).filter(Boolean) : undefined;
+    const ok = await runBatches(target, target.addBatches, "add", (ids) => {
+      const tracks = metaForIds(target.trackMetaMap, ids);
+      return client.addTracks(target.pid, ids, tracks && tracks.length ? { ...baseOpts, tracks } : baseOpts);
+    });
     target.status = ok ? (target.removeBatches.length ? "added" : "done") : canceled ? "pending" : "failed";
   }
 
@@ -313,7 +356,14 @@ export async function runSync({
     for (const target of plan.targets) {
       if (canceled || runAborted) break;
       if (target.status === "done" || !target.removeBatches.length) continue;
-      const ok = await runBatches(target, target.removeBatches, "remove", (ids) => client.removeTracks(target.pid, ids, { signal }));
+      const lookupRemove = (id) =>
+        (target.existingMetaMap && target.existingMetaMap[String(id)]) ||
+        (target.trackMetaMap instanceof Map ? target.trackMetaMap.get(String(id)) : target.trackMetaMap && target.trackMetaMap[String(id)]) ||
+        null;
+      const ok = await runBatches(target, target.removeBatches, "remove", (ids) => {
+        const tracks = ids.map(lookupRemove).filter(Boolean);
+        return client.removeTracks(target.pid, ids, tracks.length ? { ...baseOpts, tracks } : baseOpts);
+      });
       target.status = ok ? "done" : canceled ? "added" : "failed";
     }
   } else if (plan.targets.some((t) => t.removeBatches.some((b) => b.status !== "done"))) {

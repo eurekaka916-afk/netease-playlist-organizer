@@ -234,7 +234,15 @@ function wrapBackend(backend, warning) {
     getAll: (s) => guard(() => backend.getAll(s), {}),
     count: (s) => guard(() => backend.count(s), 0),
     clear: (s) => guard(() => backend.clear(s).then(() => true), false),
-    /** 退出登录：只清 session 仓库。 */
+    /** 退出单个平台登录（若为 netease 同步清理旧版 current 键）。 */
+    async clearPlatformSession(platform) {
+      let ok = await store.del("session", String(platform));
+      if (platform === "netease") {
+        if (!(await store.del("session", "current"))) ok = false;
+      }
+      return ok;
+    },
+    /** 退出全部登录：只清 session 仓库。 */
     clearSession: () => guard(() => backend.clear("session").then(() => true), false),
     /** 清除全部本地数据。 */
     async clearAll() {

@@ -147,7 +147,7 @@ export function createRelayClient({
       message = message || "参数不对，检查一下输入。";
     } else if (status === 502 || status === 504) {
       code = code || (status === 504 ? "UPSTREAM_TIMEOUT" : "UPSTREAM_ERROR");
-      message = message || "网易云那边暂时没响应，稍后再试。";
+      message = message || "音乐平台那边暂时没响应，稍后再试。";
     } else if (!code) {
       code = json ? "ERROR" : "BAD_RESPONSE";
       message = message || (json ? "请求失败了。" : "中转返回的内容看不懂，确认中转地址是否正确。");
@@ -162,17 +162,26 @@ export function createRelayClient({
       body,
       // auth：true 发送 Cookie 且 401 视为登录失效；"optional" 有就带；false 不带
       auth = true,
+      platform = "",
       idempotent = method === "GET",
       signal,
       timeoutMs: reqTimeout = timeoutMs,
       retries: reqRetries = retries,
     } = opts;
-    const url = joinUrl(base(), `/v1${path}${buildQuery(query)}`);
+    const plat = platform ? String(platform).trim().toLowerCase() : "";
+    const mergedQuery = plat && plat !== "netease" ? { platform: plat, ...(query || {}) } : query;
+    const url = joinUrl(base(), `/v1${path}${buildQuery(mergedQuery)}`);
     const headers = {};
+    if (plat && plat !== "netease") {
+      headers["X-Platform"] = plat;
+    }
     let cookie = "";
     if (auth) {
-      cookie = getCookie() || "";
-      if (cookie) headers["X-NE-Cookie"] = cookie;
+      cookie = getCookie(plat || "netease") || "";
+      if (cookie) {
+        if (plat && plat !== "netease") headers["X-Auth-Cookie"] = cookie;
+        else headers["X-NE-Cookie"] = cookie;
+      }
     }
     let payload;
     if (body !== undefined) {
@@ -209,7 +218,7 @@ export function createRelayClient({
         if (auth && cookie) {
           error.authExpired = true;
           try {
-            onAuthExpired(error);
+            onAuthExpired(error, plat || "netease");
           } catch (_) {
             /* 回调异常不影响抛错 */
           }
@@ -237,7 +246,12 @@ export function createRelayClient({
     }
   }
 
-  const ids = (list) => list.map((n) => Number(n));
+  const normId = (v) => {
+    if (typeof v === "number") return v;
+    const s = String(v ?? "").trim();
+    return /^\d{1,16}$/.test(s) ? Number(s) : s;
+  };
+  const ids = (list) => (list || []).map(normId);
 
   return {
     request,
@@ -246,10 +260,22 @@ export function createRelayClient({
     },
     getBaseUrl: base,
     ping: (o) => request("/ping", { auth: false, ...o }),
+    resolveLink: (input, { platform, ...o } = {}) =>
+      request("/resolve", { query: { input, ...(platform ? { platform } : {}) }, auth: false, timeoutMs: 20000, platform, ...o }),
+    searchTrack: ({ platform = "netease", title = "", artist = "", album = "" } = {}, o = {}) =>
+      request("/search", { query: { title, artist, ...(album ? { album } : {}) }, auth: "optional", timeoutMs: 20000, platform, ...o }),
     getPlaylist: (id, o) => request("/playlist", { query: { id }, auth: "optional", timeoutMs: 40000, ...o }),
     getWiki: (idList, o) => request("/wiki", { query: { ids: idList.join(",") }, auth: false, timeoutMs: 40000, ...o }),
-    qrCreate: (o) => request("/auth/qr/create", { method: "POST", auth: false, idempotent: true, ...o }),
+    qrCreate: ({ qrType, ...o } = {}) =>
+      request("/auth/qr/create", {
+        method: "POST",
+        ...(qrType ? { body: { qr_type: qrType } } : {}),
+        auth: false,
+        idempotent: true,
+        ...o,
+      }),
     qrCheck: (unikey, o) => request("/auth/qr/check", { query: { unikey }, auth: false, ...o }),
+    cookieLogin: (raw, o) => request("/auth/cookie", { method: "POST", body: { raw }, auth: false, idempotent: true, ...o }),
     getMe: (o) => request("/me", o),
     getMyPlaylists: (includeSubscribed = false, o) =>
       request("/me/playlists", { query: { include_subscribed: includeSubscribed ? 1 : 0 }, timeoutMs: 40000, ...o }),
@@ -258,9 +284,19 @@ export function createRelayClient({
     createPlaylist: (name, privacy = true, o) =>
       request("/playlist/create", { method: "POST", body: { name, privacy: !!privacy }, idempotent: false, ...o }),
     // 加歌与删歌重复提交结果相同，可以安全重试
-    addTracks: (pid, trackIds, o) =>
-      request("/playlist/add", { method: "POST", body: { pid: Number(pid), track_ids: ids(trackIds) }, idempotent: true, ...o }),
-    removeTracks: (pid, trackIds, o) =>
-      request("/playlist/remove", { method: "POST", body: { pid: Number(pid), track_ids: ids(trackIds) }, idempotent: true, ...o }),
+    addTracks: (pid, trackIds, { tracks, ...o } = {}) =>
+      request("/playlist/add", {
+        method: "POST",
+        body: { pid: normId(pid), track_ids: ids(trackIds), ...(Array.isArray(tracks) && tracks.length ? { tracks } : {}) },
+        idempotent: true,
+        ...o,
+      }),
+    removeTracks: (pid, trackIds, { tracks, ...o } = {}) =>
+      request("/playlist/remove", {
+        method: "POST",
+        body: { pid: normId(pid), track_ids: ids(trackIds), ...(Array.isArray(tracks) && tracks.length ? { tracks } : {}) },
+        idempotent: true,
+        ...o,
+      }),
   };
 }
