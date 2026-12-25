@@ -1,7 +1,5 @@
 # -*- coding: utf-8 -*-
-"""命令行歌单拉取、多歌单合并去重、歌词补齐、四维打标与画像分析工具（支持单歌单或多歌单合并）。"""
-from __future__ import annotations
-
+"""命令行歌单拉取、跨平台多歌单合并去重、歌词补齐、四维打标与画像分析工具（支持网易云 / QQ 音乐 / 酷狗音乐）。"""
 import argparse
 import json
 import sys
@@ -13,7 +11,12 @@ from typing import Optional
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from app.server import _import_and_merge_playlists, _recommend_template, extract_playlist_id, store
+from app.server import (
+    _import_and_merge_playlists,
+    _recommend_template,
+    parse_playlist_inputs,
+    store,
+)
 
 
 def _decade_label(publish_time: Optional[int]) -> str:
@@ -38,15 +41,27 @@ def _decade_label(publish_time: Optional[int]) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="拉取一个或多个网易云歌单、合并去重、补齐关键歌词并输出四维智能画像分析报告"
+        description="拉取一个或多个音乐歌单（支持网易云 / QQ 音乐 / 酷狗混合输入）、跨平台合并去重并输出四维智能画像分析报告"
     )
-    parser.add_argument("playlists", nargs="+", help="一个或多个网易云歌单分享链接（含 163cn.tv 短链）或纯数字歌单 ID")
+    parser.add_argument(
+        "playlists",
+        nargs="+",
+        help="一个或多个歌单分享链接（支持网易云 / QQ 音乐 / 酷狗短链）或歌单 ID",
+    )
+    parser.add_argument(
+        "--platform",
+        default="netease",
+        choices=["netease", "qq", "kugou"],
+        help="纯数字 ID 默认归属平台（默认：netease；粘贴分享链接会自动识别对应平台）",
+    )
     parser.add_argument("--use-llm", action="store_true", help="使用配置的兼容大模型精分")
     parser.add_argument("--json", action="store_true", dest="as_json", help="以 JSON 格式输出结构化摘要")
     args = parser.parse_args()
 
-    pids = [extract_playlist_id(raw) for raw in args.playlists]
-    res = _import_and_merge_playlists(pids, use_llm=args.use_llm)
+    specs = parse_playlist_inputs(args.playlists, default_platform=args.platform)
+    res = _import_and_merge_playlists(
+        specs, use_llm=args.use_llm, default_platform=args.platform
+    )
 
     ws = store.get_workspace() or {}
     songs = ws.get("songs") or []
@@ -59,6 +74,7 @@ def main() -> None:
     bucket_c = Counter(cls_map[str(s["id"])]["bucket_id"] for s in songs)
     artist_c = Counter((s.get("artists") or ["未知"])[0] for s in songs)
     decade_c = Counter(_decade_label(s.get("publishTime")) for s in songs)
+    plat_c = Counter(s.get("platform") or "netease" for s in songs)
     ost_cnt = sum(1 for s in songs if "影视OST" in (cls_map[str(s["id"])].get("tags") or []))
     unavail_cnt = sum(1 for s in songs if s.get("playable") == "unavailable")
     rec_tpl = _recommend_template(songs, cls_map)
@@ -68,6 +84,7 @@ def main() -> None:
         "playlist_id": res["playlist_id"],
         "playlist_name": res["playlist_name"],
         "source_playlists": res["source_playlists"],
+        "platforms": dict(plat_c),
         "raw_total_count": res["raw_total_count"],
         "dedup_removed_count": res["dedup_removed_count"],
         "total_songs": len(songs),
@@ -90,9 +107,9 @@ def main() -> None:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return
 
-    total = len(songs)
+    total = len(songs) or 1
     print(
-        f"工作区: {res['playlist_name']} | 合并前 {res['raw_total_count']} 首 → 去重后 {total} 首"
+        f"工作区: {res['playlist_name']} | 合并前 {res['raw_total_count']} 首 -> 去重后 {len(songs)} 首"
         f"（剔除重复 {res['dedup_removed_count']} 首，变灰不可播 {unavail_cnt} 首，新补歌词 {res['lyrics_fetched']} 首）"
     )
     print(f"影视/剧集 OST 曲目: {ost_cnt} 首 ({ost_cnt / total * 100:.1f}%)")

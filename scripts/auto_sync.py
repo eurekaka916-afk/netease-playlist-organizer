@@ -1,26 +1,31 @@
 # -*- coding: utf-8 -*-
-"""无头自动维护脚本：定时拉取最新歌单 → 增量分类 → 同步分类歌单与智能歌单 → 轮换考古盲盒 → 刷新灰歌待复活歌单。"""
-from __future__ import annotations
-
+"""无头自动维护脚本：定时拉取最新歌单 -> 增量分类 -> 同步分类歌单与智能歌单 -> 轮换考古盲盒 -> 刷新灰歌待复活歌单（支持多平台）。"""
 import argparse
 import json
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from app.server import (
+    PLATFORM_LABELS,
+    SongId,
     _collect_bucket_items,
     _import_and_merge_playlists,
+    _is_protected_liked_playlist,
     _tool_generated_playlist_names,
     build_enriched_songs,
+    coerce_entity_id,
     compute_health_report,
+    infer_platform_from_id,
     matches_filters,
     normalize_filter_spec,
-    provider,
+    parse_playlist_inputs,
+    providers,
+    resolve_songs_for_platform,
     smart_shuffle_items,
     sort_song_items,
     store,
@@ -28,40 +33,100 @@ from app.server import (
 
 
 def _sync_named_playlist(
+    target_platform: str,
     by_name: Dict[str, Dict[str, Any]],
     name: str,
-    track_ids: List[int],
+    items: List[Dict[str, Any]],
     *,
     mode: str = "replace",
     privacy: bool = True,
 ) -> Dict[str, Any]:
+    target_prov = providers[target_platform]
     matched = by_name.get(name)
-    if matched and matched.get("specialType") == 5:
-        return {"name": name, "action": "安全拦截", "added": 0, "removed": 0, "errors": ["禁止修改红心源歌单"]}
-    if not track_ids:
-        return {"name": name, "action": "跳过空列表", "added": 0, "removed": 0, "errors": []}
+    if matched and _is_protected_liked_playlist(matched):
+        return {
+            "name": name,
+            "platform": target_platform,
+            "action": "安全拦截",
+            "added": 0,
+            "removed": 0,
+            "errors": [f"禁止修改{PLATFORM_LABELS[target_platform]}红心/我喜欢源歌单"],
+        }
+    if not items:
+        return {
+            "name": name,
+            "platform": target_platform,
+            "action": "跳过空列表",
+            "added": 0,
+            "removed": 0,
+            "errors": [],
+        }
+
+    matched_refs, unmatched_items = resolve_songs_for_platform(
+        items, target_platform, allow_network_search=True
+    )
+    if not matched_refs:
+        return {
+            "name": name,
+            "platform": target_platform,
+            "action": "未匹配到曲目",
+            "matched_count": 0,
+            "unmatched_count": len(unmatched_items),
+            "added": 0,
+            "removed": 0,
+            "errors": [],
+        }
+
     if matched:
         pid = matched["id"]
         if mode == "replace":
-            res = provider.replace_playlist_tracks(pid, track_ids)
-            return {"name": name, "action": "差量对齐", **res}
-        res = provider.sync_tracks_incremental(pid, track_ids)
-        return {"name": name, "action": "增量追加", **res}
-    created = provider.create_playlist(name, privacy=privacy)
+            res = target_prov.replace_playlist_tracks(pid, matched_refs)
+            return {
+                "name": name,
+                "platform": target_platform,
+                "action": "差量对齐",
+                "matched_count": len(matched_refs),
+                "unmatched_count": len(unmatched_items),
+                **res,
+            }
+        res = target_prov.sync_tracks_incremental(pid, matched_refs)
+        return {
+            "name": name,
+            "platform": target_platform,
+            "action": "增量追加",
+            "matched_count": len(matched_refs),
+            "unmatched_count": len(unmatched_items),
+            **res,
+        }
+
+    created = target_prov.create_playlist(name, privacy=privacy)
     pid = created["id"]
     time.sleep(0.6)
-    res = provider.sync_tracks_incremental(pid, track_ids)
-    by_name[name] = {"id": pid, "name": name, "specialType": 0}
-    return {"name": name, "action": "新建隐私歌单" if privacy else "新建公开歌单", **res}
+    res = target_prov.sync_tracks_incremental(pid, matched_refs)
+    by_name[name] = {"id": pid, "name": name, "specialType": 0, "is_liked": False}
+    return {
+        "name": name,
+        "platform": target_platform,
+        "action": "新建隐私歌单" if privacy else "新建公开歌单",
+        "matched_count": len(matched_refs),
+        "unmatched_count": len(unmatched_items),
+        **res,
+    }
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="网易云歌单无头自动维护脚本（适合配合定时任务每周自动执行）"
+        description="多平台音乐歌单无头自动维护脚本（适合配合定时任务每周自动执行）"
+    )
+    parser.add_argument(
+        "--platform",
+        default="netease",
+        choices=["netease", "qq", "kugou"],
+        help="目标同步音乐平台（默认：netease）",
     )
     parser.add_argument("--no-refresh", action="store_true", help="跳过拉取最新源歌单，直接使用本地工作区缓存")
-    parser.add_argument("--all-owned", action="store_true", help="合并刷新当前账号下全部自建源歌单（自动排除工具输出歌单）")
-    parser.add_argument("--playlist-ids", default="", help="指定刷新单个或多个歌单 ID（逗号分隔）")
+    parser.add_argument("--all-owned", action="store_true", help="合并刷新目标账号下全部自建源歌单（自动排除工具输出歌单）")
+    parser.add_argument("--playlist-ids", default="", help="指定刷新单个或多个歌单 ID / 链接（逗号分隔）")
     parser.add_argument("--use-llm", action="store_true", help="对新增曲目启用已配置的外部大模型精分")
     parser.add_argument("--sync-buckets", action="store_true", help="同步全部自定义分类歌单")
     parser.add_argument("--mode", default="copy", choices=["copy", "move"], help="分类同步模式：copy（增量追加）或 move（严格对齐）")
@@ -77,12 +142,15 @@ def main() -> None:
     if not (args.sync_buckets or args.sync_smart or args.archaeology > 0 or args.sync_grey):
         args.sync_buckets = True
 
-    status = provider.get_login_status()
+    plat = args.platform
+    target_prov = providers[plat]
+    status = target_prov.get_login_status()
     if not status.get("logged_in"):
-        print("尚未登录网易云音乐，请先在本地控制台登录并保存 session.json。", file=sys.stderr)
+        print(f"尚未登录{PLATFORM_LABELS[plat]}，请先在本地控制台完成登录。", file=sys.stderr)
         sys.exit(1)
 
     report: Dict[str, Any] = {
+        "platform": plat,
         "account": status.get("nickname"),
         "started_at": int(time.time()),
         "refresh": None,
@@ -92,50 +160,59 @@ def main() -> None:
         "grey_playlist": None,
     }
 
-    existing_playlists = provider.list_user_playlists()
+    existing_playlists = target_prov.list_user_playlists()
     by_name = {pl["name"]: pl for pl in existing_playlists}
 
     if not args.no_refresh:
         if args.playlist_ids.strip():
-            pids = [int(x.strip()) for x in args.playlist_ids.split(",") if x.strip().isdigit()]
-            if pids:
-                report["refresh"] = _import_and_merge_playlists(pids, use_llm=args.use_llm)
+            specs = parse_playlist_inputs(args.playlist_ids, default_platform=plat)
+            if specs:
+                report["refresh"] = _import_and_merge_playlists(
+                    specs, use_llm=args.use_llm, default_platform=plat
+                )
         elif args.all_owned:
             tool_names = _tool_generated_playlist_names()
-            pids = [
-                int(p["id"])
+            specs = [
+                (plat, coerce_entity_id(p["id"]))
                 for p in existing_playlists
-                if (p.get("specialType") == 5 or (p.get("name") or "").strip() not in tool_names)
+                if (_is_protected_liked_playlist(p) or (p.get("name") or "").strip() not in tool_names)
                 and (p.get("trackCount") or 0) > 0
             ]
-            if pids:
+            if specs:
                 report["refresh"] = _import_and_merge_playlists(
-                    pids,
+                    specs,
                     use_llm=args.use_llm,
-                    custom_name=f"全部自建歌单总库（{len(pids)} 个）" if len(pids) > 1 else None,
+                    custom_name=f"{PLATFORM_LABELS[plat]}自建歌单总库（{len(specs)} 个）" if len(specs) > 1 else None,
+                    default_platform=plat,
                 )
         else:
             ws = store.get_workspace()
-            src_pids = [int(m["id"]) for m in ((ws or {}).get("source_playlists") or [])]
-            if not src_pids:
+            src_specs: List[Tuple[str, SongId]] = [
+                (m.get("platform") or infer_platform_from_id(m["id"]), coerce_entity_id(m["id"]))
+                for m in ((ws or {}).get("source_playlists") or [])
+            ]
+            if not src_specs:
                 cfg = store.get_buckets_config()
                 if cfg.get("source_playlist_id"):
-                    src_pids = [int(cfg["source_playlist_id"])]
+                    cid = coerce_entity_id(cfg["source_playlist_id"])
+                    src_specs = [(infer_platform_from_id(cid), cid)]
                 else:
-                    liked = next((p for p in existing_playlists if p.get("specialType") == 5), None)
+                    liked = next((p for p in existing_playlists if _is_protected_liked_playlist(p)), None)
                     if not liked:
-                        print("未找到源歌单或「我喜欢的音乐」。", file=sys.stderr)
+                        print("未找到源歌单或红心/我喜欢歌单。", file=sys.stderr)
                         sys.exit(1)
-                    src_pids = [int(liked["id"])]
-            report["refresh"] = _import_and_merge_playlists(src_pids, use_llm=args.use_llm)
+                    src_specs = [(plat, coerce_entity_id(liked["id"]))]
+            report["refresh"] = _import_and_merge_playlists(
+                src_specs, use_llm=args.use_llm, default_platform=plat
+            )
 
     if args.sync_buckets:
         cfg, grouped, _ = _collect_bucket_items(sort=args.sort)
         privacy = bool(cfg.get("default_privacy", True))
         sync_mode = "replace" if args.mode == "move" else "append"
         for b in cfg.get("buckets") or []:
-            tids = [it["id"] for it in (grouped.get(b["id"]) or [])]
-            res = _sync_named_playlist(by_name, b["name"], tids, mode=sync_mode, privacy=privacy)
+            b_items = grouped.get(b["id"]) or []
+            res = _sync_named_playlist(plat, by_name, b["name"], b_items, mode=sync_mode, privacy=privacy)
             report["buckets"].append(res)
             time.sleep(0.5)
 
@@ -147,9 +224,10 @@ def main() -> None:
             if sp.get("limit"):
                 matched = matched[: int(sp["limit"])]
             res = _sync_named_playlist(
+                plat,
                 by_name,
                 sp["name"],
-                [it["id"] for it in matched],
+                matched,
                 mode=sp.get("mode") or "replace",
                 privacy=bool(sp.get("privacy", True)),
             )
@@ -166,9 +244,9 @@ def main() -> None:
         if len(fresh) < min(args.archaeology, len(pool)):
             fresh = pool
         picked = smart_shuffle_items(fresh)[: args.archaeology]
-        picked_ids = [it["id"] for it in picked]
-        res = _sync_named_playlist(by_name, args.archaeology_name, picked_ids, mode="replace", privacy=True)
-        if res.get("action") != "安全拦截" and not res.get("errors") and picked_ids:
+        picked_ids = [coerce_entity_id(it["id"]) for it in picked]
+        res = _sync_named_playlist(plat, by_name, args.archaeology_name, picked, mode="replace", privacy=True)
+        if res.get("action") not in ("安全拦截", "未匹配到曲目") and not res.get("errors") and picked_ids:
             now = int(time.time())
             for sid in picked_ids:
                 hist["drawn"][str(sid)] = now
@@ -179,9 +257,9 @@ def main() -> None:
 
     if args.sync_grey:
         health = compute_health_report()
-        grey_ids = [s["id"] for s in health["grey_songs"]]
+        grey_items = health["grey_songs"]
         report["grey_playlist"] = _sync_named_playlist(
-            by_name, args.grey_name, grey_ids, mode="replace", privacy=True
+            plat, by_name, args.grey_name, grey_items, mode="replace", privacy=True
         )
 
     report["finished_at"] = int(time.time())
@@ -190,7 +268,7 @@ def main() -> None:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return
 
-    print(f"自动维护完成（账号：{report['account']}）")
+    print(f"自动维护完成（平台：{PLATFORM_LABELS[plat]}，账号：{report['account']}）")
     if report["refresh"]:
         r = report["refresh"]
         print(f"- 刷新工作区「{r['playlist_name']}」：共 {r['total_songs']} 首，新增 {r['new_songs']} 首")
