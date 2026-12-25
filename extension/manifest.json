@@ -1,15 +1,19 @@
 {
   "manifest_version": 3,
-  "name": "网易云歌单整理助手 · 一键登录桥接",
-  "version": "2.0.0",
-  "description": "自动读取已登录的网易云网页版登录态并安全传给本机歌单整理控制台，告别 F12 手动复制 Cookie 与扫码风控。",
+  "name": "音乐歌单整理助手 · 多平台登录桥接",
+  "version": "2.4.0",
+  "description": "自动读取已登录的网易云音乐、QQ 音乐、酷狗音乐网页版登录态并安全传给本机歌单整理控制台，免 F12 手动复制凭证。",
   "permissions": ["cookies", "tabs"],
   "host_permissions": [
     "https://music.163.com/*",
-    "http://127.0.0.1/*"
+    "https://*.163.com/*",
+    "https://*.qq.com/*",
+    "https://*.kugou.com/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
   ],
   "action": {
     "default_popup": "popup.html",
-    "default_title": "一键连接本地歌单整理器"
+    "default_title": "多平台登录桥接 · 本地歌单整理器"
   }
 }
