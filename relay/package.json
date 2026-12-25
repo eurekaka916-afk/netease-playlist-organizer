@@ -1,8 +1,8 @@
 {
   "name": "npo-relay",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "private": true,
-  "description": "网易云歌单整理器手机在线版的无状态中转服务（零运行时依赖）",
+  "description": "多平台音乐歌单整理器（网易云 / QQ音乐 / 酷狗）手机在线版的无状态中转服务（零运行时依赖）",
   "type": "module",
   "license": "MIT",
   "engines": {
