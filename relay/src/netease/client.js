@@ -2,6 +2,7 @@
 // 所有错误信息都只包含业务码，不回显上游响应体，更不含 Cookie。
 
 import { RelayError, unauthorized, upstreamError, upstreamTimeout } from "../errors.js";
+import { pickBestTrackMatch } from "../hash.js";
 import { weapiEncrypt } from "./weapi.js";
 import { collectSetCookies, serializeCookie, DEFAULT_COOKIES } from "./cookies.js";
 import { classifyTrackPlayable, pyGet } from "./playable.js";
@@ -346,6 +347,44 @@ export function createNeteaseClient({ fetchImpl, sleep, timeoutMs = 15000 }) {
     return res.code;
   }
 
+  /** 按歌名与歌手搜索单曲并评分挑选最佳匹配（优先带凭证 weapi，匿名或 50000005 风控自动回退 /api/cloudsearch/pc）。 */
+  async function searchTrack({ title, artist = "", album = "" }, cookie = null) {
+    const query = `${title} ${artist}`.trim();
+    const reqCookie = cookie && Object.keys(cookie).length ? cookie : DEFAULT_COOKIES;
+    let data = null;
+    try {
+      const res = await weapi(
+        "/weapi/cloudsearch/get/web",
+        { s: query, type: 1, limit: 10, offset: 0, total: true },
+        { cookie: reqCookie },
+      );
+      data = res.data;
+    } catch {
+      data = null;
+    }
+    if (!data || data.code !== 200 || !Array.isArray(data.result?.songs)) {
+      data = await postFormJson(
+        "/api/cloudsearch/pc",
+        { s: query, type: "1", limit: "10", offset: "0" },
+        { cookie: reqCookie },
+      );
+    }
+    if (!data || data.code !== 200) {
+      throwIfAuthOrVerify(data);
+      throw upstreamError(`搜索歌曲失败（网易云返回 ${data?.code ?? "未知"}）`);
+    }
+    const rawSongs = Array.isArray(data.result?.songs) ? data.result.songs : [];
+    const candidates = rawSongs
+      .filter((s) => s && s.id)
+      .map((s) => ({
+        ...mapSong(s, s.privilege || {}),
+        raw_id: String(s.id),
+        platform: "netease",
+      }));
+    const hit = pickBestTrackMatch(candidates, { title, artist, album });
+    return { matched: Boolean(hit), track: hit || null };
+  }
+
   return {
     weapi,
     getAccount,
@@ -358,6 +397,7 @@ export function createNeteaseClient({ fetchImpl, sleep, timeoutMs = 15000 }) {
     getPlaylistTrackIds,
     createPlaylist,
     manipulateTracks,
+    searchTrack,
     throwIfAuthOrVerify,
   };
 }
