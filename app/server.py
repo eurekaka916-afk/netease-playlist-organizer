@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
-"""歌单自动整理工具本地 FastAPI 后端服务 v2.0（全账号多歌单合并去重、动态分类模板、浏览器插件桥接、PyInstaller 兼容）。"""
-from __future__ import annotations
+"""歌单自动整理工具本地 FastAPI 后端服务 v2.4（支持网易云 / QQ音乐 / 酷狗跨平台合并去重、曲目匹配同步与浏览器插件桥接）。"""
 
 import random
 import re
@@ -9,10 +8,10 @@ import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 from urllib.parse import urljoin, urlparse
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
@@ -21,8 +20,23 @@ from pydantic import BaseModel
 from app.classifier import knowledge as kb
 from app.classifier.engine import PlaylistClassifier
 from app.paths import get_bundle_dir, get_runtime_dir
+from app.providers.base import (
+    MusicProvider,
+    normalize_artist_name,
+    normalize_title_keep_version,
+)
+from app.providers.kugou import KugouProvider
 from app.providers.netease import NeteaseProvider
+from app.providers.qqmusic import QQMusicProvider
 from app.store import LocalStore
+
+SongId = Union[int, str]
+VALID_PLATFORMS = ("netease", "qq", "kugou")
+PLATFORM_LABELS: Dict[str, str] = {
+    "netease": "网易云音乐",
+    "qq": "QQ 音乐",
+    "kugou": "酷狗音乐",
+}
 
 RUNTIME_DIR = get_runtime_dir()
 BUNDLE_DIR = get_bundle_dir()
@@ -30,8 +44,15 @@ STATIC_DIR = BUNDLE_DIR / "app" / "static"
 
 store = LocalStore(RUNTIME_DIR, BUNDLE_DIR)
 provider = NeteaseProvider(store.session_file)
+qq_provider = QQMusicProvider(store.qq_session_file)
+kugou_provider = KugouProvider(store.kugou_session_file)
+providers: Dict[str, Any] = {
+    "netease": provider,
+    "qq": qq_provider,
+    "kugou": kugou_provider,
+}
 
-app = FastAPI(title="歌单自动整理器 · Netease Playlist Organizer", version="2.3.0")
+app = FastAPI(title="歌单自动整理器 · Multi-Platform Playlist Organizer", version="2.4.0")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 # 仅允许本机页面与浏览器扩展向本地回环端口发起跨域请求（供 Chrome/Edge 插件一键传递登录态）
@@ -42,6 +63,15 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def _no_cache_static_middleware(request: Request, call_next):
+    response = await call_next(request)
+    path = request.url.path
+    if path == "/" or path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
 
 _sync_lock = threading.Lock()
 _sync_state: Dict[str, Any] = {
@@ -194,6 +224,112 @@ def extract_playlist_id(raw: Any) -> int:
     raise ValueError("链接中未找到歌单 ID（请确认粘贴的是歌单链接而非单曲链接）")
 
 
+def coerce_entity_id(raw: Any) -> SongId:
+    """保持纯数字 ID 为 int（100% 兼容网易云历史数据），带平台前缀 ID 保持 str。"""
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    s = str(raw or "").strip()
+    if s.isdigit():
+        return int(s)
+    if s.lower().startswith("netease:") and s.split(":", 1)[1].strip().isdigit():
+        return int(s.split(":", 1)[1].strip())
+    return s
+
+
+def infer_platform_from_id(raw: Any, default: str = "netease") -> str:
+    s = str(raw or "").strip().lower()
+    if s.startswith("qq:") or s.startswith("dir_"):
+        return "qq"
+    if s.startswith("kugou:") or s.startswith("collection_") or s.startswith("list_") or s.startswith("special_"):
+        return "kugou"
+    if s.startswith("netease:"):
+        return "netease"
+    return default if default in VALID_PLATFORMS else "netease"
+
+
+def normalize_platform_name(platform: Optional[str], default: str = "netease") -> str:
+    p = str(platform or default).strip().lower()
+    if p not in VALID_PLATFORMS:
+        raise HTTPException(status_code=400, detail=f"不支持的音乐平台: {platform}")
+    return p
+
+
+def parse_single_playlist_input(raw: Any, default_platform: str = "netease") -> Tuple[str, SongId]:
+    """自动识别单条歌单分享链接或 ID 所属的平台并返回 (platform, canonical_id)。"""
+    if isinstance(raw, (tuple, list)) and len(raw) == 2:
+        plat = str(raw[0] or default_platform).strip().lower()
+        if plat not in VALID_PLATFORMS:
+            raise ValueError(f"不支持的音乐平台: {plat}")
+        return parse_single_playlist_input(raw[1], default_platform=plat)
+
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        if default_platform == "qq":
+            return "qq", f"qq:{raw}"
+        if default_platform == "kugou":
+            return "kugou", kugou_provider.extract_playlist_id(str(raw))
+        return "netease", int(raw)
+
+    text = str(raw or "").strip()
+    if not text:
+        raise ValueError("歌单输入不能为空")
+    low = text.lower()
+
+    if low.startswith("netease:"):
+        return "netease", extract_playlist_id(text.split(":", 1)[1].strip())
+    if low.startswith("qq:") or low.startswith("dir_"):
+        return "qq", qq_provider.extract_playlist_id(text)
+    if low.startswith("kugou:") or low.startswith("collection_") or low.startswith("list_"):
+        return "kugou", kugou_provider.extract_playlist_id(text)
+
+    if "163.com" in low or "163cn.tv" in low:
+        return "netease", extract_playlist_id(text)
+    if "qq.com" in low:
+        return "qq", qq_provider.extract_playlist_id(text)
+    if "kugou.com" in low or "kugou.cn" in low:
+        return "kugou", kugou_provider.extract_playlist_id(text)
+
+    fb = default_platform if default_platform in VALID_PLATFORMS else "netease"
+    if fb == "qq":
+        return "qq", qq_provider.extract_playlist_id(text)
+    if fb == "kugou":
+        return "kugou", kugou_provider.extract_playlist_id(text)
+    return "netease", extract_playlist_id(text)
+
+
+def parse_playlist_inputs(
+    raw_inputs: Any, default_platform: str = "netease"
+) -> List[Tuple[str, SongId]]:
+    """批量解析混合多平台歌单链接或 ID 列表。"""
+    chunks: List[Any] = []
+    if isinstance(raw_inputs, str):
+        for line in re.split(r"[\r\n]+", raw_inputs):
+            line = line.strip()
+            if not line:
+                continue
+            if "http://" not in line.lower() and "https://" not in line.lower() and "," in line:
+                chunks.extend(p.strip() for p in line.split(",") if p.strip())
+            else:
+                chunks.append(line)
+    elif isinstance(raw_inputs, (list, tuple)):
+        for item in raw_inputs:
+            if isinstance(item, str) and ("\n" in item or "\r" in item):
+                chunks.extend(p.strip() for p in re.split(r"[\r\n]+", item) if p.strip())
+            elif item is not None and str(item).strip():
+                chunks.append(item)
+    elif raw_inputs is not None:
+        chunks.append(raw_inputs)
+
+    parsed: List[Tuple[str, SongId]] = []
+    seen: Set[Tuple[str, str]] = set()
+    for ch in chunks:
+        plat, pid = parse_single_playlist_input(ch, default_platform=default_platform)
+        key = (plat, str(pid))
+        if key not in seen:
+            seen.add(key)
+            parsed.append((plat, pid))
+    return parsed
+
+
 def _song_year(publish_time: Optional[int]) -> str:
     if not publish_time or publish_time <= 0:
         return "-"
@@ -271,15 +407,40 @@ def _needs_lyric_enrichment(song: Dict[str, Any]) -> bool:
     return False
 
 
+def _extract_netease_id_for_song(song: Optional[Dict[str, Any]]) -> Optional[int]:
+    """从歌曲对象或其跨平台引用中安全提取网易云纯数字歌曲 ID（纯 QQ/酷狗曲目返回 None）。"""
+    if not isinstance(song, dict):
+        return None
+    raw_id = song.get("id")
+    plat = song.get("platform") or infer_platform_from_id(raw_id)
+    if plat == "netease":
+        if isinstance(raw_id, int) and not isinstance(raw_id, bool):
+            return raw_id
+        s = str(raw_id or "").strip()
+        if s.isdigit():
+            return int(s)
+    refs = song.get("platform_refs")
+    if isinstance(refs, dict):
+        ne_ref = refs.get("netease")
+        if isinstance(ne_ref, dict):
+            ne_id = ne_ref.get("id") or ne_ref.get("raw_id")
+            if isinstance(ne_id, int) and not isinstance(ne_id, bool):
+                return ne_id
+            if str(ne_id or "").strip().isdigit():
+                return int(str(ne_id).strip())
+    return None
+
+
 def enrich_lyrics_for_songs(songs: List[Dict[str, Any]]) -> int:
     lyrics_cache = store.get_lyrics_cache()
-    need = []
+    need: List[Tuple[str, str, Dict[str, Any]]] = []
     for s in songs:
         sid = str(s["id"])
         if sid in lyrics_cache:
             continue
         if _needs_lyric_enrichment(s):
-            need.append(int(s["id"]))
+            plat = s.get("platform") or infer_platform_from_id(s["id"])
+            need.append((sid, plat, s))
 
     if not need:
         return 0
@@ -288,29 +449,36 @@ def enrich_lyrics_for_songs(songs: List[Dict[str, Any]]) -> int:
     created_sessions: List[Any] = []
     sess_lock = threading.Lock()
 
-    def _get_thread_session():
-        sess = getattr(thread_local, "session", None)
+    def _get_thread_session(plat: str) -> Any:
+        attr = f"session_{plat}"
+        sess = getattr(thread_local, attr, None)
         if sess is None:
-            sess = provider.create_worker_session(copy_cookies=False)
-            thread_local.session = sess
+            prov = providers.get(plat) or provider
+            sess = prov.create_worker_session(copy_cookies=False)
+            setattr(thread_local, attr, sess)
             with sess_lock:
                 created_sessions.append(sess)
         return sess
 
-    def _fetch(tid: int) -> Tuple[str, str]:
-        sess = _get_thread_session()
+    def _fetch(item: Tuple[str, str, Dict[str, Any]]) -> Tuple[str, str]:
+        sid, plat, song_obj = item
+        sess = _get_thread_session(plat)
+        prov = providers.get(plat) or provider
         for attempt in range(2):
             try:
-                return str(tid), provider.fetch_song_lyric(tid, session=sess)
+                if plat == "qq":
+                    qq_mid = song_obj.get("qq_mid") or ((song_obj.get("platform_refs") or {}).get("qq") or {}).get("qq_mid") or ""
+                    return sid, prov.fetch_song_lyric(song_obj["id"], session=sess, song_mid=qq_mid)
+                return sid, prov.fetch_song_lyric(song_obj["id"], session=sess)
             except Exception:
                 if attempt == 0:
                     time.sleep(0.35)
-        return str(tid), ""
+        return sid, ""
 
     fetched = 0
     try:
         with ThreadPoolExecutor(max_workers=5) as ex:
-            for fut in as_completed(ex.submit(_fetch, tid) for tid in need):
+            for fut in as_completed(ex.submit(_fetch, item) for item in need):
                 sid, lrc = fut.result()
                 if lrc:
                     lyrics_cache[sid] = lrc
@@ -333,19 +501,22 @@ def _compute_wiki_progress(
     total = len(songs)
     cached = 0
     hit = 0
+    fetchable_missing = 0
     for s in songs:
         entry = cache.get(str(s["id"]))
         if isinstance(entry, dict):
             cached += 1
             if not entry.get("empty"):
                 hit += 1
+        elif _extract_netease_id_for_song(s) is not None:
+            fetchable_missing += 1
     with _wiki_lock:
         snap = dict(_wiki_state)
     return {
         "total_songs": total,
         "cached_count": cached,
         "hit_count": hit,
-        "missing_count": max(0, total - cached),
+        "missing_count": fetchable_missing,
         "running": bool(snap.get("running")),
         "done": int(snap.get("done") or 0),
         "task_total": int(snap.get("total") or 0),
@@ -366,19 +537,30 @@ def enrich_wiki_for_songs(
     on_progress: Optional[Any] = None,
     retry_empty: bool = False,
 ) -> Dict[str, int]:
-    """并发分块拉取网易云官方音乐百科并增量持久化到 wiki_cache.json（支持随时安全暂停）。"""
+    """并发分块拉取网易云官方音乐百科并增量持久化到 wiki_cache.json（自动跳过无网易云映射的其他平台曲目）。"""
     wiki_cache = store.get_wiki_cache()
-    need: List[int] = []
-    seen: Set[int] = set()
-    for s in songs:
-        tid = int(s["id"])
-        if tid in seen:
-            continue
-        seen.add(tid)
-        prev = wiki_cache.get(str(tid))
-        if prev is None or (retry_empty and isinstance(prev, dict) and prev.get("empty")):
-            need.append(tid)
+    native_seeds: Dict[str, Dict[str, Any]] = {}
+    ne_to_canonical_sids: Dict[int, List[str]] = defaultdict(list)
 
+    for s in songs:
+        sid = str(s["id"])
+        prev = wiki_cache.get(sid)
+        if prev is None and isinstance(s.get("native_wiki"), dict):
+            native_seeds[sid] = s["native_wiki"]
+            prev = s["native_wiki"]
+
+        ne_tid = _extract_netease_id_for_song(s)
+        if ne_tid is None:
+            continue
+        is_native_seed = isinstance(prev, dict) and str(prev.get("source") or "").endswith("_native")
+        if prev is None or is_native_seed or (retry_empty and isinstance(prev, dict) and prev.get("empty")):
+            if sid not in ne_to_canonical_sids[ne_tid]:
+                ne_to_canonical_sids[ne_tid].append(sid)
+
+    if native_seeds:
+        wiki_cache = store.merge_wiki_cache(native_seeds)
+
+    need: List[int] = list(ne_to_canonical_sids.keys())
     total = len(need)
     if total == 0:
         return {"total": 0, "done": 0, "fetched": 0, "failed": 0, "stopped": False}
@@ -387,7 +569,7 @@ def enrich_wiki_for_songs(
     created_sessions: List[Any] = []
     sess_lock = threading.Lock()
 
-    def _get_thread_session():
+    def _get_thread_session() -> Any:
         sess = getattr(thread_local, "session", None)
         if sess is None:
             sess = provider.create_worker_session(copy_cookies=False)
@@ -396,21 +578,21 @@ def enrich_wiki_for_songs(
                 created_sessions.append(sess)
         return sess
 
-    def _fetch(tid: int) -> Tuple[str, Optional[Dict[str, Any]]]:
+    def _fetch(ne_tid: int) -> Tuple[int, Optional[Dict[str, Any]]]:
         if stop_event and stop_event.is_set():
-            return str(tid), None
+            return ne_tid, None
         sess = _get_thread_session()
         for attempt in range(2):
             if stop_event and stop_event.is_set():
-                return str(tid), None
+                return ne_tid, None
             try:
-                info = provider.fetch_song_wiki(tid, session=sess)
+                info = provider.fetch_song_wiki(ne_tid, session=sess)
                 time.sleep(random.uniform(0.06, 0.14))
-                return str(tid), info
+                return ne_tid, info
             except Exception:
                 if attempt == 0:
                     time.sleep(0.4)
-        return str(tid), None
+        return ne_tid, None
 
     done = 0
     fetched = 0
@@ -425,13 +607,16 @@ def enrich_wiki_for_songs(
                 chunk = need[start : start + chunk_size]
                 futures = [ex.submit(_fetch, tid) for tid in chunk]
                 for fut in as_completed(futures):
-                    sid, info = fut.result()
+                    ne_tid, info = fut.result()
                     if stop_event and stop_event.is_set() and info is None:
                         continue
                     done += 1
                     if info is not None:
-                        wiki_cache[sid] = info
-                        pending_updates[sid] = info
+                        for c_sid in ne_to_canonical_sids.get(ne_tid, [str(ne_tid)]):
+                            if info.get("empty") and isinstance(wiki_cache.get(c_sid), dict) and not wiki_cache[c_sid].get("empty"):
+                                continue
+                            wiki_cache[c_sid] = info
+                            pending_updates[c_sid] = info
                         fetched += 1
                     else:
                         failed += 1
@@ -587,9 +772,22 @@ def _build_enriched_songs() -> List[Dict[str, Any]]:
             else:
                 conf = "medium"
 
+        canonical_id = coerce_entity_id(s["id"])
+        plat = s.get("platform") or infer_platform_from_id(canonical_id)
+        plats = list(s.get("platforms") or [plat])
+        if plat not in plats:
+            plats.insert(0, plat)
+        refs = s.get("platform_refs") or {}
+        qq_mid_val = s.get("qq_mid") or ((refs.get("qq") or {}).get("qq_mid")) or ""
+
         out.append(
             {
-                "id": int(s["id"]),
+                "id": canonical_id,
+                "raw_id": s.get("raw_id") or str(canonical_id),
+                "platform": plat,
+                "platforms": plats,
+                "platform_refs": refs,
+                "qq_mid": qq_mid_val,
                 "order": idx + 1,
                 "is_dusty": is_dusty,
                 "playable": playable,
@@ -673,6 +871,7 @@ def normalize_filter_spec(raw: Dict[str, Any]) -> Dict[str, Any]:
         "confidence": str(raw.get("confidence") or "all").strip(),
         "artist": str(raw.get("artist") or "").strip(),
         "source_playlist": str(raw.get("source_playlist") or "").strip(),
+        "source_platform": str(raw.get("source_platform") or "").strip().lower(),
         "q_low": str(raw.get("q") or "").strip().lower(),
     }
 
@@ -683,6 +882,11 @@ def matches_filters(
     *,
     ignore_dim: Optional[str] = None,
 ) -> bool:
+    sp_plat = spec.get("source_platform") or ""
+    if sp_plat and sp_plat != "all":
+        item_plats = item.get("platforms") or [item.get("platform") or "netease"]
+        if sp_plat not in item_plats:
+            return False
     if ignore_dim != "bucket" and spec["buckets"] and item["bucket_id"] not in spec["buckets"]:
         return False
     if ignore_dim != "language":
@@ -887,67 +1091,285 @@ def _compute_facets(
     return _compute_facets_from_spec(all_items, spec)
 
 
+def _build_song_platform_ref(s: Dict[str, Any], plat: str) -> Dict[str, Any]:
+    cid = coerce_entity_id(s["id"])
+    arts = s.get("artist_list") if "artist_list" in s else (s.get("artists") if isinstance(s.get("artists"), list) else [])
+    ref: Dict[str, Any] = {
+        "id": cid,
+        "raw_id": str(s.get("raw_id") or cid),
+        "platform": plat,
+        "name": s.get("name") or "",
+        "artists": list(arts or []),
+        "album": s.get("album") or "",
+        "playable": _resolve_song_playable(s),
+    }
+    if plat == "qq":
+        ref["qq_mid"] = str(s.get("qq_mid") or "")
+        ref["qq_type"] = int(s.get("qq_type") or 0)
+    elif plat == "kugou":
+        ref["kg_album_id"] = int(s.get("kg_album_id") or 0)
+        ref["kg_mixsongid"] = int(s.get("kg_mixsongid") or 0)
+        ref["kg_fileid"] = int(s.get("kg_fileid") or 0)
+    return ref
+
+
+def _song_cross_platform_fp(name: str, artists: List[str]) -> Optional[Tuple[str, str]]:
+    norm_t = normalize_title_keep_version(name or "")
+    primary_a = normalize_artist_name((artists or [""])[0] if artists else "")
+    if norm_t and primary_a:
+        return (norm_t, primary_a)
+    return None
+
+
+def resolve_songs_for_platform(
+    items: List[Dict[str, Any]],
+    target_platform: str,
+    allow_network_search: bool = True,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """将工作区歌曲集合解析为目标平台的标准曲目引用列表，返回 (matched_refs, unmatched_items)。"""
+    plat = normalize_platform_name(target_platform)
+    target_prov = providers[plat]
+    matches_cache = store.get_track_matches()
+    now = int(time.time())
+    ttl_unmatched = 7 * 86400
+
+    pending_searches: Dict[str, Tuple[str, List[str], str]] = {}
+    resolved_by_index: Dict[int, Optional[Dict[str, Any]]] = {}
+    key_to_indices: Dict[str, List[int]] = defaultdict(list)
+
+    for idx, it in enumerate(items):
+        item_plat = it.get("platform") or infer_platform_from_id(it["id"])
+        refs = it.get("platform_refs") or {}
+        if item_plat == plat:
+            resolved_by_index[idx] = _build_song_platform_ref(it, plat)
+            continue
+        if isinstance(refs.get(plat), dict) and refs[plat].get("id") is not None:
+            cached_ref = dict(refs[plat])
+            cached_ref["id"] = coerce_entity_id(cached_ref["id"])
+            cached_ref["platform"] = plat
+            resolved_by_index[idx] = cached_ref
+            continue
+
+        arts = (
+            it.get("artist_list")
+            if isinstance(it.get("artist_list"), list)
+            else (
+                it.get("artists")
+                if isinstance(it.get("artists"), list)
+                else [x.strip() for x in str(it.get("artists") or "").split("/") if x.strip()]
+            )
+        )
+        fp = _song_cross_platform_fp(it.get("name") or "", arts)
+        norm_fp = f"{fp[0]}::{fp[1]}" if fp else f"{normalize_title_keep_version(it.get('name') or '')}::"
+        cache_key = f"{plat}:{norm_fp}"
+        cached = matches_cache.get(cache_key)
+        if isinstance(cached, dict):
+            if cached.get("unmatched"):
+                if (now - int(cached.get("matched_at") or 0)) < ttl_unmatched or not allow_network_search:
+                    resolved_by_index[idx] = None
+                    continue
+            elif cached.get("id") is not None:
+                c_ref = dict(cached)
+                c_ref["id"] = coerce_entity_id(c_ref["id"])
+                c_ref["platform"] = plat
+                resolved_by_index[idx] = c_ref
+                continue
+
+        if not allow_network_search:
+            resolved_by_index[idx] = None
+            continue
+
+        key_to_indices[cache_key].append(idx)
+        if cache_key not in pending_searches:
+            pending_searches[cache_key] = (
+                str(it.get("name") or ""),
+                list(arts or []),
+                str(it.get("album") or ""),
+            )
+
+    if pending_searches:
+        thread_local = threading.local()
+        created_sessions: List[Any] = []
+        sess_lock = threading.Lock()
+        new_cache_entries: Dict[str, Dict[str, Any]] = {}
+
+        def _get_sess() -> Any:
+            s = getattr(thread_local, "sess", None)
+            if s is None:
+                s = target_prov.create_worker_session(copy_cookies=False)
+                thread_local.sess = s
+                with sess_lock:
+                    created_sessions.append(s)
+            return s
+
+        def _do_search(ck: str, args_tuple: Tuple[str, List[str], str]) -> Tuple[str, Optional[Dict[str, Any]]]:
+            s_name, s_arts, s_alb = args_tuple
+            sess = _get_sess()
+            try:
+                res = target_prov.search_track(s_name, s_arts, s_alb, session=sess)
+                return ck, res
+            except Exception:
+                return ck, None
+
+        try:
+            with ThreadPoolExecutor(max_workers=4) as ex:
+                futs = [ex.submit(_do_search, ck, val) for ck, val in pending_searches.items()]
+                for fut in as_completed(futs):
+                    ck, found = fut.result()
+                    if found and found.get("id") is not None:
+                        found_copy = dict(found)
+                        found_copy["id"] = coerce_entity_id(found_copy["id"])
+                        found_copy["platform"] = plat
+                        new_cache_entries[ck] = {**found_copy, "matched_at": now}
+                        for i_pos in key_to_indices.get(ck, []):
+                            resolved_by_index[i_pos] = found_copy
+                    else:
+                        new_cache_entries[ck] = {"unmatched": True, "matched_at": now}
+                        for i_pos in key_to_indices.get(ck, []):
+                            resolved_by_index[i_pos] = None
+        finally:
+            for s in created_sessions:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+
+        if new_cache_entries:
+            store.merge_track_matches(new_cache_entries)
+
+    matched_refs: List[Dict[str, Any]] = []
+    unmatched_items: List[Dict[str, Any]] = []
+    seen_target_ids: Set[str] = set()
+    for idx, it in enumerate(items):
+        ref = resolved_by_index.get(idx)
+        if ref and ref.get("id") is not None:
+            ref_key = str(ref["id"])
+            if ref_key not in seen_target_ids:
+                seen_target_ids.add(ref_key)
+                matched_refs.append(ref)
+        else:
+            unmatched_items.append(it)
+
+    return matched_refs, unmatched_items
+
+
 def _import_and_merge_playlists(
-    pids: List[int], use_llm: bool = False, custom_name: Optional[str] = None
+    pids: Sequence[Any],
+    use_llm: bool = False,
+    custom_name: Optional[str] = None,
+    default_platform: str = "netease",
 ) -> Dict[str, Any]:
     """
-    拉取 1 个或多个歌单、按歌曲 ID 严格合并去重、生成体检报告并分类。
+    拉取 1 个或多个（可跨平台混合）歌单、按同平台精确 ID + 跨平台归一化歌名歌手合并去重并分类。
     安全原则：先完成全部拉取并确认有效曲目非空，再更新运行时工作区与配置，避免失败冲空旧状态。
     """
-    unique_pids: List[int] = []
-    seen_p = set()
-    for p in pids:
-        if p not in seen_p:
-            seen_p.add(p)
-            unique_pids.append(int(p))
-
-    if not unique_pids:
+    unique_specs = parse_playlist_inputs(list(pids), default_platform=default_platform)
+    if not unique_specs:
         raise ValueError("请至少提供一个有效的歌单 ID 或链接")
 
-    fetched_list: List[Dict[str, Any]] = []
-    for idx, pid in enumerate(unique_pids):
-        pl = provider.fetch_playlist_tracks(pid)
+    fetched_list: List[Tuple[str, Dict[str, Any]]] = []
+    for idx, (plat, pid) in enumerate(unique_specs):
+        prov = providers.get(plat) or provider
+        try:
+            pl = prov.fetch_playlist_tracks(pid)
+        except Exception as exc:
+            msg = str(exc)
+            # 多歌单合并时若混入「默认收藏」等 0 首歌单，自动跳过空歌单而不中断整体合并
+            if len(unique_specs) > 1 and ("为空" in msg or "未返回任何曲目" in msg or "没有歌曲" in msg):
+                continue
+            raise
         if pl.get("songs"):
-            fetched_list.append(pl)
-        if idx + 1 < len(unique_pids):
+            pl.setdefault("platform", plat)
+            fetched_list.append((plat, pl))
+        if idx + 1 < len(unique_specs):
             time.sleep(0.25)
 
     if not fetched_list:
         raise RuntimeError(
-            "未拉取到任何歌曲：目标歌单可能为空、不存在或设为私密（请先登录网易云后再试）。"
+            "未拉取到任何歌曲：目标歌单可能为空、不存在或设为私密（请先登录对应平台后再试）。"
         )
 
-    # 合并去重，同时记录每首歌来自哪些原歌单
     merged_songs: List[Dict[str, Any]] = []
-    by_song_id: Dict[int, Dict[str, Any]] = {}
+    by_exact_id: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    by_cross_fp: Dict[Tuple[str, str], Dict[str, Any]] = {}
     source_meta: List[Dict[str, Any]] = []
+    native_wiki_seeds: Dict[str, Dict[str, Any]] = {}
+    track_match_seeds: Dict[str, Dict[str, Any]] = {}
     raw_total = 0
     dedup_removed = 0
+    now = int(time.time())
 
-    for pl in fetched_list:
-        pl_name = pl.get("name") or f"歌单_{pl['playlist_id']}"
+    for spec_plat, pl in fetched_list:
+        pl_plat = pl.get("platform") or spec_plat
+        pl_cid = coerce_entity_id(pl["playlist_id"])
+        pl_name = pl.get("name") or f"歌单_{pl_cid}"
         pl_songs = pl.get("songs") or []
         raw_total += len(pl_songs)
         source_meta.append(
-            {"id": int(pl["playlist_id"]), "name": pl_name, "raw_count": len(pl_songs)}
+            {
+                "id": pl_cid,
+                "platform": pl_plat,
+                "name": pl_name,
+                "raw_count": len(pl_songs),
+            }
         )
+        pl["playlist_id"] = pl_cid
+        pl["platform"] = pl_plat
         store.save_playlist(pl)
 
         for s in pl_songs:
-            sid = int(s["id"])
-            if sid in by_song_id:
+            cid = coerce_entity_id(s["id"])
+            exact_key = (pl_plat, str(cid))
+            ref_obj = _build_song_platform_ref(s, pl_plat)
+            fp = _song_cross_platform_fp(s.get("name") or "", s.get("artists") or [])
+
+            if exact_key in by_exact_id:
                 dedup_removed += 1
-                if pl_name not in by_song_id[sid]["from_playlists"]:
-                    by_song_id[sid]["from_playlists"].append(pl_name)
-            else:
-                copy_song = dict(s)
-                copy_song["from_playlists"] = [pl_name]
-                by_song_id[sid] = copy_song
-                merged_songs.append(copy_song)
+                existing_song = by_exact_id[exact_key]
+                if pl_name not in existing_song["from_playlists"]:
+                    existing_song["from_playlists"].append(pl_name)
+                continue
+
+            if fp is not None and fp in by_cross_fp and pl_plat not in by_cross_fp[fp]["platforms"]:
+                dedup_removed += 1
+                target_song = by_cross_fp[fp]
+                target_song["platforms"].append(pl_plat)
+                target_song["platform_refs"][pl_plat] = ref_obj
+                if pl_name not in target_song["from_playlists"]:
+                    target_song["from_playlists"].append(pl_name)
+                if not target_song.get("publishTime") and s.get("publishTime"):
+                    target_song["publishTime"] = s["publishTime"]
+                if not target_song.get("album") and s.get("album"):
+                    target_song["album"] = s["album"]
+                if pl_plat == "qq" and s.get("qq_mid") and not target_song.get("qq_mid"):
+                    target_song["qq_mid"] = s["qq_mid"]
+                if isinstance(s.get("native_wiki"), dict) and str(target_song["id"]) not in native_wiki_seeds:
+                    native_wiki_seeds[str(target_song["id"])] = s["native_wiki"]
+
+                fp_key = f"{fp[0]}::{fp[1]}"
+                for p_key, p_ref in target_song["platform_refs"].items():
+                    track_match_seeds[f"{p_key}:{fp_key}"] = {**p_ref, "matched_at": now}
+
+                by_exact_id[exact_key] = target_song
+                continue
+
+            copy_song = dict(s)
+            copy_song["id"] = cid
+            copy_song["raw_id"] = str(s.get("raw_id") or cid)
+            copy_song["platform"] = pl_plat
+            copy_song["platforms"] = [pl_plat]
+            copy_song["platform_refs"] = {pl_plat: ref_obj}
+            copy_song["from_playlists"] = [pl_name]
+            by_exact_id[exact_key] = copy_song
+            if fp is not None and fp not in by_cross_fp:
+                by_cross_fp[fp] = copy_song
+            if isinstance(copy_song.get("native_wiki"), dict):
+                native_wiki_seeds[str(cid)] = copy_song["native_wiki"]
+            merged_songs.append(copy_song)
 
     old_ws = store.get_workspace()
-    old_ids = {int(s["id"]) for s in (old_ws or {}).get("songs") or []}
-    new_count = sum(1 for s in merged_songs if int(s["id"]) not in old_ids)
+    old_ids = {str(s["id"]) for s in (old_ws or {}).get("songs") or []}
+    new_count = sum(1 for s in merged_songs if str(s["id"]) not in old_ids)
 
     dup_examples = [
         {
@@ -955,9 +1377,10 @@ def _import_and_merge_playlists(
             "artists": " / ".join(s.get("artists") or []),
             "count": len(s["from_playlists"]),
             "playlists": s["from_playlists"][:4],
+            "platforms": s.get("platforms") or [s.get("platform") or "netease"],
         }
         for s in merged_songs
-        if len(s["from_playlists"]) > 1
+        if len(s["from_playlists"]) > 1 or len(s.get("platforms") or []) > 1
     ][:12]
 
     ws_name = (
@@ -975,23 +1398,42 @@ def _import_and_merge_playlists(
         "raw_total_count": raw_total,
         "dedup_removed_count": dedup_removed,
         "duplicate_examples": dup_examples,
-        "updated_at": int(time.time()),
+        "updated_at": now,
         "songs": merged_songs,
     }
 
-    # 全部拉取合并成功后再更新配置与工作区缓存
     cfg = store.get_buckets_config()
     cfg["source_playlist_id"] = source_meta[0]["id"]
     cfg["source_playlist_ids"] = [m["id"] for m in source_meta]
     store.save_buckets_config(cfg)
     store.save_workspace(workspace)
 
-    lyrics_fetched = enrich_lyrics_for_songs(merged_songs)
-    # 小型歌单（缺失百科 <= 50 首）导入时顺手秒级补全官方百科；大型歌单不阻塞导入，由前端异步一键补全
+    if track_match_seeds:
+        store.merge_track_matches(track_match_seeds)
+
     wiki_cache_now = store.get_wiki_cache()
-    missing_wiki = sum(1 for s in merged_songs if str(s["id"]) not in wiki_cache_now)
+    if native_wiki_seeds:
+        seed_to_write = {
+            sid: nw
+            for sid, nw in native_wiki_seeds.items()
+            if sid not in wiki_cache_now or (isinstance(wiki_cache_now.get(sid), dict) and wiki_cache_now[sid].get("empty"))
+        }
+        if seed_to_write:
+            wiki_cache_now = store.merge_wiki_cache(seed_to_write)
+
+    lyrics_fetched = enrich_lyrics_for_songs(merged_songs)
+    # 小型歌单（有网易云 ID 且缺失官方百科 <= 50 首）导入时顺手秒级补全；其他平台曲目自动跳过
+    missing_ne_wiki = sum(
+        1
+        for s in merged_songs
+        if _extract_netease_id_for_song(s) is not None
+        and (
+            str(s["id"]) not in wiki_cache_now
+            or str((wiki_cache_now.get(str(s["id"])) or {}).get("source") or "").endswith("_native")
+        )
+    )
     wiki_fetched = 0
-    if 0 < missing_wiki <= 50:
+    if 0 < missing_ne_wiki <= 50:
         wiki_res = enrich_wiki_for_songs(merged_songs)
         wiki_fetched = wiki_res.get("fetched", 0)
         wiki_cache_now = store.get_wiki_cache()
@@ -1022,8 +1464,10 @@ def _import_and_merge_playlists(
     }
 
 
-def _import_and_classify_playlist(pid: int, use_llm: bool = False) -> Dict[str, Any]:
-    return _import_and_merge_playlists([pid], use_llm=use_llm)
+def _import_and_classify_playlist(
+    pid: SongId, use_llm: bool = False, default_platform: str = "netease"
+) -> Dict[str, Any]:
+    return _import_and_merge_playlists([pid], use_llm=use_llm, default_platform=default_platform)
 
 
 def _normalize_title_for_dup(name: str) -> str:
@@ -1302,15 +1746,15 @@ def export_songs_for_agent(
     lyrics_cache = store.get_lyrics_cache()
     progress = _compute_agent_progress(items)
 
-    id_filter: Optional[Set[int]] = None
+    id_filter: Optional[Set[str]] = None
     if scope.startswith("ids:"):
         raw_ids = scope.split(":", 1)[1]
-        id_filter = {int(x.strip()) for x in raw_ids.split(",") if x.strip().isdigit()}
+        id_filter = {x.strip() for x in raw_ids.split(",") if x.strip()}
 
     selected = []
     for it in items:
         if id_filter is not None:
-            if it["id"] not in id_filter:
+            if str(it["id"]) not in id_filter:
                 continue
             if it["locked"] and not include_locked:
                 continue
@@ -1497,7 +1941,7 @@ def apply_agent_classifications(
     }
 
 
-# ---------- Pydantic 请求模型（全量使用 Optional/List 兼容 Python 3.9） ----------
+# ---------- Pydantic 请求模型（全量使用 Optional/Union/List/Dict 兼容 Python 3.9） ----------
 
 class SongPatchBody(BaseModel):
     bucket_id: Optional[str] = None
@@ -1508,7 +1952,7 @@ class SongPatchBody(BaseModel):
 
 
 class BatchSongsBody(BaseModel):
-    song_ids: List[int]
+    song_ids: List[Union[int, str]]
     bucket_id: Optional[str] = None
     language: Optional[str] = None
     mood: Optional[str] = None
@@ -1525,7 +1969,7 @@ class BatchByArtistBody(BaseModel):
 
 
 class UnlockSongsBody(BaseModel):
-    song_ids: Optional[List[int]] = None
+    song_ids: Optional[List[Union[int, str]]] = None
     unlock_all: bool = False
     reclassify: bool = False
 
@@ -1539,12 +1983,14 @@ class ReclassifyBody(BaseModel):
 class RefreshBody(BaseModel):
     playlist_input: Optional[str] = None
     use_llm: bool = False
+    platform: str = "netease"
 
 
 class MergePlaylistsBody(BaseModel):
-    playlist_inputs: List[str]
+    playlist_inputs: List[Union[str, int]]
     merge_name: Optional[str] = None
     use_llm: bool = False
+    platform: str = "netease"
 
 
 class LoadAllOwnedBody(BaseModel):
@@ -1552,6 +1998,7 @@ class LoadAllOwnedBody(BaseModel):
     exclude_tool_generated: bool = True
     merge_name: Optional[str] = None
     use_llm: bool = False
+    platform: str = "netease"
 
 
 class SwitchPlaylistBody(BaseModel):
@@ -1601,6 +2048,7 @@ class SyncExecuteBody(BaseModel):
     name_overrides: Optional[Dict[str, str]] = None
     mode: str = "copy"  # copy（增量追加） | move（严格差量对齐，移出改桶旧歌）
     sort: str = "recent"  # recent | dust | pop | year_asc | year_desc | shuffle
+    platform: str = "netease"
 
 
 class CustomSyncBody(BaseModel):
@@ -1609,6 +2057,7 @@ class CustomSyncBody(BaseModel):
     privacy: bool = True
     sort: str = "recent"
     limit: Optional[int] = None
+    platform: str = "netease"
     bucket: str = "all"
     buckets: Optional[List[str]] = None
     language: str = "all"
@@ -1632,6 +2081,7 @@ class CustomSyncBody(BaseModel):
     confidence: str = "all"
     artist: str = ""
     source_playlist: str = ""
+    source_platform: Optional[str] = None
     q: str = ""
 
 
@@ -1639,6 +2089,7 @@ class GreySyncBody(BaseModel):
     playlist_name: str = "灰歌待复活"
     mode: str = "replace"
     privacy: bool = True
+    platform: str = "netease"
 
 
 class ArchaeologyDrawBody(BaseModel):
@@ -1650,9 +2101,10 @@ class ArchaeologyDrawBody(BaseModel):
 
 
 class ArchaeologySyncBody(BaseModel):
-    song_ids: List[int]
+    song_ids: List[Union[int, str]]
     playlist_name: str = "每日考古"
     privacy: bool = True
+    platform: str = "netease"
 
 
 class SmartPlaylistSaveBody(BaseModel):
@@ -1663,10 +2115,12 @@ class SmartPlaylistSaveBody(BaseModel):
     limit: Optional[int] = None
     privacy: bool = True
     mode: str = "replace"
+    platform: str = "netease"
 
 
 class SmartPlaylistSyncBody(BaseModel):
     ids: Optional[List[str]] = None
+    platform: Optional[str] = None
 
 
 class WikiEnrichBody(BaseModel):
@@ -1683,6 +2137,10 @@ class CookieLoginBody(BaseModel):
     cookie: str
 
 
+class QrCreateBody(BaseModel):
+    qr_type: Optional[str] = "qq"
+
+
 # ---------- 页面入口与健康检查 ----------
 
 @app.get("/", response_class=HTMLResponse)
@@ -1694,7 +2152,12 @@ def index_page():
 @app.get("/api/ping")
 def api_ping():
     """供浏览器插件自动发现正在运行的本地控制台端口。"""
-    return {"ok": True, "app": "netease-playlist-organizer", "version": "2.3.0"}
+    return {
+        "ok": True,
+        "app": "netease-playlist-organizer",
+        "version": "2.4.0",
+        "platforms": list(VALID_PLATFORMS),
+    }
 
 
 # ---------- 核心概览、歌单体检与模板接口 ----------
@@ -1851,7 +2314,8 @@ def api_overview():
             }
             for t in store.get_templates()
         ],
-        "account": provider.get_login_status(),
+        "account": providers["netease"].get_login_status(),
+        "accounts": {p: providers[p].get_login_status() for p in VALID_PLATFORMS},
         "llm": {
             "enabled": bool(llm_cfg.get("enabled")),
             "base_url": llm_cfg.get("base_url") or "https://api.deepseek.com/v1",
@@ -1927,6 +2391,7 @@ def api_songs(
     confidence: str = Query(default="all"),
     artist: str = Query(default=""),
     source_playlist: str = Query(default=""),
+    source_platform: Optional[str] = Query(default=None),
     q: str = Query(default=""),
     sort: str = Query(default="recent"),
     page: int = Query(default=1, ge=1),
@@ -1957,6 +2422,7 @@ def api_songs(
             "confidence": confidence,
             "artist": artist,
             "source_playlist": source_playlist,
+            "source_platform": source_platform,
             "q": q,
         }
     )
@@ -2063,17 +2529,32 @@ def api_unlock_songs(body: UnlockSongsBody):
     return {"ok": True, "unlocked": unlocked}
 
 
-@app.get("/api/songs/{song_id}/lyric")
-def api_song_lyric(song_id: int):
+@app.get("/api/songs/{song_id:path}/lyric")
+def api_song_lyric(song_id: str):
+    sid_norm = coerce_entity_id(song_id)
+    sid = str(sid_norm)
     ws = store.get_workspace()
-    song = next((s for s in ((ws or {}).get("songs") or []) if int(s["id"]) == song_id), None)
+    song = next(
+        (s for s in ((ws or {}).get("songs") or []) if str(s["id"]) == sid),
+        None,
+    )
+    plat = (song or {}).get("platform") or infer_platform_from_id(sid_norm)
+    target_prov = providers.get(plat) or provider
+
     cache = store.get_lyrics_cache()
-    sid = str(song_id)
     raw_lyric = cache.get(sid)
     fetched_now = False
     if raw_lyric is None:
         try:
-            raw_lyric = provider.fetch_song_lyric(song_id)
+            if plat == "qq":
+                qq_mid_hint = (
+                    (song or {}).get("qq_mid")
+                    or (((song or {}).get("platform_refs") or {}).get("qq") or {}).get("qq_mid")
+                    or ""
+                )
+                raw_lyric = target_prov.fetch_song_lyric(sid_norm, song_mid=qq_mid_hint)
+            else:
+                raw_lyric = target_prov.fetch_song_lyric(sid_norm)
             if raw_lyric:
                 cache[sid] = raw_lyric
                 store.save_lyrics_cache(cache)
@@ -2089,15 +2570,18 @@ def api_song_lyric(song_id: int):
             if txt:
                 lines.append(txt)
 
-    # 顺手加载/缓存该曲目的网易云官方音乐百科（曲风/推荐标签/BPM/影视关联）
     wiki_cache = store.get_wiki_cache()
     wiki_entry = wiki_cache.get(sid)
-    if wiki_entry is None:
+    ne_song_id = _extract_netease_id_for_song(song) if song else (sid_norm if isinstance(sid_norm, int) else None)
+    if wiki_entry is None and ne_song_id is not None:
         try:
-            wiki_entry = provider.fetch_song_wiki(song_id)
+            wiki_entry = provider.fetch_song_wiki(int(ne_song_id))
             store.merge_wiki_cache({sid: wiki_entry})
         except Exception:
             wiki_entry = None
+    elif wiki_entry is None and song and isinstance(song.get("native_wiki"), dict):
+        wiki_entry = song["native_wiki"]
+
     wiki_out = (
         {
             "genres": wiki_entry.get("genres") or [],
@@ -2110,18 +2594,42 @@ def api_song_lyric(song_id: int):
         else None
     )
 
+    raw_part = str(
+        (song or {}).get("raw_id")
+        or (sid.split(":", 1)[1] if ":" in sid else sid)
+    )
+    if plat == "qq":
+        qq_mid = (
+            (song or {}).get("qq_mid")
+            or (((song or {}).get("platform_refs") or {}).get("qq") or {}).get("qq_mid")
+            or ""
+        )
+        detail_token = qq_mid or raw_part
+        web_url = f"https://y.qq.com/n/ryqq/songDetail/{detail_token}"
+        app_url = web_url
+        outchain_url = ""
+    elif plat == "kugou":
+        web_url = f"https://www.kugou.com/song/#hash={raw_part}"
+        app_url = web_url
+        outchain_url = ""
+    else:
+        web_url = f"https://music.163.com/#/song?id={raw_part}"
+        app_url = f"orpheus://song/{raw_part}"
+        outchain_url = f"https://music.163.com/outchain/player?type=2&id={raw_part}&auto=0&height=66"
+
     return {
-        "song_id": song_id,
-        "name": (song or {}).get("name") or f"歌曲 {song_id}",
+        "song_id": sid_norm,
+        "platform": plat,
+        "name": (song or {}).get("name") or f"歌曲 {sid_norm}",
         "artists": " / ".join((song or {}).get("artists") or []),
         "album": (song or {}).get("album") or "",
         "is_instrumental": is_instrumental,
         "lines": lines,
         "fetched_now": fetched_now,
         "wiki": wiki_out,
-        "web_url": f"https://music.163.com/#/song?id={song_id}",
-        "app_url": f"orpheus://song/{song_id}",
-        "outchain_url": f"https://music.163.com/outchain/player?type=2&id={song_id}&auto=0&height=66",
+        "web_url": web_url,
+        "app_url": app_url,
+        "outchain_url": outchain_url,
     }
 
 
@@ -2168,8 +2676,9 @@ def api_rerun_classify(body: ReclassifyBody):
     return {"ok": True, "processed": len(target_ids), "use_llm": body.use_llm}
 
 
-@app.patch("/api/songs/{song_id}/bucket")
-def api_update_song_meta(song_id: int, body: SongPatchBody):
+@app.patch("/api/songs/{song_id:path}/bucket")
+def api_update_song_meta(song_id: str, body: SongPatchBody):
+    sid_norm = coerce_entity_id(song_id)
     cfg = store.get_buckets_config()
     if body.bucket_id:
         valid = {b["id"] for b in (cfg.get("buckets") or [])}
@@ -2183,7 +2692,7 @@ def api_update_song_meta(song_id: int, body: SongPatchBody):
         raise HTTPException(status_code=400, detail="无效的曲风选项")
 
     entry = store.update_song_bucket(
-        song_id,
+        sid_norm,
         bucket_id=body.bucket_id,
         language=body.language,
         mood=body.mood,
@@ -2191,80 +2700,109 @@ def api_update_song_meta(song_id: int, body: SongPatchBody):
         lock=body.lock,
         reason="手动微调",
     )
-    return {"ok": True, "song_id": song_id, "classification": entry}
+    return {"ok": True, "song_id": sid_norm, "classification": entry}
 
 
-# ---------- 全账号歌单列举、单歌单导入与多歌单合并去重 ----------
+# ---------- 全账号歌单列举、单歌单导入与跨平台多歌单合并去重 ----------
+
+def _list_playlists_for_platform(platform: str, include_subscribed: bool = False) -> Dict[str, Any]:
+    plat = normalize_platform_name(platform)
+    target_prov = providers[plat]
+    status = target_prov.get_login_status()
+    if not status.get("logged_in"):
+        raise HTTPException(status_code=401, detail=f"请先登录{PLATFORM_LABELS[plat]}")
+    try:
+        tool_names = _tool_generated_playlist_names()
+        playlists = target_prov.list_user_playlists(include_subscribed=include_subscribed)
+        for pl in playlists:
+            name = (pl.get("name") or "").strip()
+            is_liked = bool(
+                pl.get("is_liked")
+                or pl.get("specialType") == 5
+                or int(pl.get("dirid") or 0) == 201
+                or int(pl.get("listid") or 0) in (1, 2)
+            )
+            pl["is_liked"] = is_liked
+            pl["platform"] = plat
+            pl["is_tool_generated"] = (not is_liked) and (name in tool_names)
+        return {"platform": plat, "account": status, "playlists": playlists}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"拉取{PLATFORM_LABELS[plat]}歌单列表失败: {exc}")
+
 
 @app.get("/api/netease/playlists")
 def api_list_user_playlists(include_subscribed: bool = Query(default=False)):
-    """获取当前登录账号下的歌单（默认自建歌单，可选包含收藏歌单），自动标记红心与工具输出歌单。"""
-    status = provider.get_login_status()
-    if not status.get("logged_in"):
-        raise HTTPException(status_code=401, detail="请先登录网易云音乐")
-    try:
-        tool_names = _tool_generated_playlist_names()
-        playlists = provider.list_user_playlists(include_subscribed=include_subscribed)
-        for pl in playlists:
-            name = (pl.get("name") or "").strip()
-            pl["is_liked"] = pl.get("specialType") == 5
-            pl["is_tool_generated"] = (not pl["is_liked"]) and (name in tool_names)
-        return {"account": status, "playlists": playlists}
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"拉取账号歌单列表失败: {exc}")
+    """获取当前网易云登录账号下的歌单（保留兼容路由）。"""
+    return _list_playlists_for_platform("netease", include_subscribed=include_subscribed)
+
+
+@app.get("/api/platforms/{platform}/playlists")
+def api_list_platform_playlists(
+    platform: str, include_subscribed: bool = Query(default=False)
+):
+    """获取指定音乐平台登录账号下的歌单列表。"""
+    return _list_playlists_for_platform(platform, include_subscribed=include_subscribed)
 
 
 @app.post("/api/playlists/merge")
 def api_merge_playlists(body: MergePlaylistsBody):
-    """支持同时传入多个歌单 ID / 分享链接，合并去重后统一分类。"""
+    """支持同时传入多个（可跨平台混合）歌单 ID / 分享链接，合并去重后统一分类。"""
     if not body.playlist_inputs:
         raise HTTPException(status_code=400, detail="请至少选择或输入一个歌单")
-    pids: List[int] = []
-    for raw in body.playlist_inputs:
-        if not str(raw or "").strip():
-            continue
-        try:
-            pids.append(extract_playlist_id(raw))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=f"歌单输入无效（{raw}）：{exc}")
-    if not pids:
+    def_plat = normalize_platform_name(body.platform)
+    try:
+        specs = parse_playlist_inputs(body.playlist_inputs, default_platform=def_plat)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"歌单输入无效：{exc}")
+    if not specs:
         raise HTTPException(status_code=400, detail="未解析出有效的歌单 ID")
     try:
-        return _import_and_merge_playlists(pids, use_llm=body.use_llm, custom_name=body.merge_name)
+        return _import_and_merge_playlists(
+            specs,
+            use_llm=body.use_llm,
+            custom_name=body.merge_name,
+            default_platform=def_plat,
+        )
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"合并拉取歌单失败: {exc}")
 
 
 @app.post("/api/playlist/load_all_owned")
 def api_load_all_owned_playlists(body: LoadAllOwnedBody):
-    """一键拉取并合并去重当前账号下的全部自建源歌单（默认自动排除工具生成的分类/智能歌单防套娃）。"""
-    status = provider.get_login_status()
+    """一键拉取并合并去重指定平台账号下的全部自建源歌单（默认自动排除工具输出歌单防套娃）。"""
+    plat = normalize_platform_name(body.platform)
+    target_prov = providers[plat]
+    status = target_prov.get_login_status()
     if not status.get("logged_in"):
-        raise HTTPException(status_code=401, detail="请先登录网易云音乐")
+        raise HTTPException(status_code=401, detail=f"请先登录{PLATFORM_LABELS[plat]}")
     try:
         tool_names = _tool_generated_playlist_names()
-        all_pls = provider.list_user_playlists(include_subscribed=body.include_subscribed)
-        picked: List[int] = []
+        all_pls = target_prov.list_user_playlists(include_subscribed=body.include_subscribed)
+        picked: List[Tuple[str, SongId]] = []
         for pl in all_pls:
             if not body.include_subscribed and not pl.get("is_owner", True):
                 continue
             name = (pl.get("name") or "").strip()
-            if body.exclude_tool_generated and pl.get("specialType") != 5 and name in tool_names:
+            is_liked = bool(pl.get("is_liked") or pl.get("specialType") == 5)
+            if body.exclude_tool_generated and not is_liked and name in tool_names:
                 continue
             if (pl.get("trackCount") or 0) <= 0:
                 continue
-            picked.append(int(pl["id"]))
+            picked.append((plat, coerce_entity_id(pl["id"])))
         if not picked:
             raise HTTPException(status_code=404, detail="未找到可整理的自建源歌单")
         default_name = (
-            f"全部歌单总库（{len(picked)} 个歌单）"
+            f"{PLATFORM_LABELS[plat]}全部歌单总库（{len(picked)} 个歌单）"
             if body.include_subscribed
-            else f"全部自建歌单总库（{len(picked)} 个）"
+            else f"{PLATFORM_LABELS[plat]}自建歌单总库（{len(picked)} 个）"
         )
         return _import_and_merge_playlists(
             picked,
             use_llm=body.use_llm,
             custom_name=(body.merge_name or "").strip() or (default_name if len(picked) > 1 else None),
+            default_platform=plat,
         )
     except HTTPException:
         raise
@@ -2289,13 +2827,14 @@ def api_switch_local_playlist(body: SwitchPlaylistBody):
     pl = store.get_playlist(body.playlist_id)
     if not pl or not pl.get("songs"):
         raise HTTPException(status_code=404, detail="未找到该本地歌单缓存")
-    pid = pl["playlist_id"]
+    pid = coerce_entity_id(pl["playlist_id"])
+    plat = pl.get("platform") or infer_platform_from_id(pid)
     name = pl.get("name") or f"歌单_{pid}"
     songs = pl.get("songs") or []
     workspace = {
         "mode": "single",
         "name": name,
-        "source_playlists": [{"id": int(pid), "name": name, "raw_count": len(songs)}],
+        "source_playlists": [{"id": pid, "platform": plat, "name": name, "raw_count": len(songs)}],
         "raw_total_count": len(songs),
         "dedup_removed_count": 0,
         "duplicate_examples": [],
@@ -2304,13 +2843,13 @@ def api_switch_local_playlist(body: SwitchPlaylistBody):
     }
     cfg = store.get_buckets_config()
     cfg["source_playlist_id"] = pid
-    cfg["source_playlist_ids"] = [int(pid)]
+    cfg["source_playlist_ids"] = [pid]
     store.save_buckets_config(cfg)
     store.save_workspace(workspace)
-    return {"ok": True, "playlist_id": pid, "name": name, "track_count": len(songs)}
+    return {"ok": True, "playlist_id": pid, "platform": plat, "name": name, "track_count": len(songs)}
 
 
-@app.delete("/api/playlists/local/{playlist_id}")
+@app.delete("/api/playlists/local/{playlist_id:path}")
 def api_delete_local_playlist(playlist_id: str):
     cfg = store.get_buckets_config()
     if str(cfg.get("source_playlist_id") or "") == str(playlist_id):
@@ -2325,44 +2864,58 @@ def api_delete_local_playlist(playlist_id: str):
 @app.post("/api/playlist/refresh")
 def api_refresh_playlist(body: RefreshBody):
     cfg = store.get_buckets_config()
+    def_plat = normalize_platform_name(body.platform)
     if body.playlist_input:
-        # 支持多行/逗号分隔一次粘贴多个链接
-        parts = [p.strip() for p in re.split(r"[\r\n]+", body.playlist_input) if p.strip()]
-        pids: List[int] = []
-        for p in parts:
-            try:
-                pids.append(extract_playlist_id(p))
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc))
         try:
-            return _import_and_merge_playlists(pids, use_llm=body.use_llm)
+            specs = parse_playlist_inputs(body.playlist_input, default_platform=def_plat)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        try:
+            return _import_and_merge_playlists(specs, use_llm=body.use_llm, default_platform=def_plat)
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"拉取网易云歌单失败: {exc}")
+            raise HTTPException(status_code=502, detail=f"拉取歌单失败: {exc}")
 
     # 未传新输入时，沿用当前工作区的全部源歌单刷新
     ws = store.get_workspace()
-    existing_pids = [m["id"] for m in ((ws or {}).get("source_playlists") or [])]
-    if not existing_pids and cfg.get("source_playlist_id"):
-        existing_pids = [int(cfg["source_playlist_id"])]
-    if not existing_pids:
-        raise HTTPException(status_code=400, detail="请先粘贴网易云歌单链接或 ID，或登录后勾选你的歌单")
+    existing_specs: List[Tuple[str, SongId]] = []
+    for m in ((ws or {}).get("source_playlists") or []):
+        mid = coerce_entity_id(m["id"])
+        mplat = m.get("platform") or infer_platform_from_id(mid)
+        existing_specs.append((mplat, mid))
+    if not existing_specs and cfg.get("source_playlist_id"):
+        cid = coerce_entity_id(cfg["source_playlist_id"])
+        existing_specs = [(infer_platform_from_id(cid), cid)]
+    if not existing_specs:
+        raise HTTPException(status_code=400, detail="请先粘贴歌单分享链接或 ID，或登录后勾选你的歌单")
     try:
-        return _import_and_merge_playlists(existing_pids, use_llm=body.use_llm)
+        return _import_and_merge_playlists(existing_specs, use_llm=body.use_llm, default_platform=def_plat)
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"刷新网易云歌单失败: {exc}")
+        raise HTTPException(status_code=502, detail=f"刷新歌单失败: {exc}")
 
 
 @app.post("/api/playlist/load_my_liked")
-def api_load_my_liked(use_llm: bool = Query(default=False)):
-    status = provider.get_login_status()
+def api_load_my_liked(
+    use_llm: bool = Query(default=False),
+    platform: str = Query(default="netease"),
+):
+    plat = normalize_platform_name(platform)
+    target_prov = providers[plat]
+    status = target_prov.get_login_status()
     if not status.get("logged_in"):
-        raise HTTPException(status_code=401, detail="请先登录网易云音乐")
-    playlists = provider.list_user_playlists()
-    liked = next((p for p in playlists if p.get("specialType") == 5), None)
+        raise HTTPException(status_code=401, detail=f"请先登录{PLATFORM_LABELS[plat]}")
+    playlists = target_prov.list_user_playlists()
+    liked = next(
+        (p for p in playlists if p.get("is_liked") or p.get("specialType") == 5),
+        None,
+    )
     if not liked:
-        raise HTTPException(status_code=404, detail="未在当前账号下找到「我喜欢的音乐」歌单，请手动勾选或粘贴歌单链接")
+        raise HTTPException(status_code=404, detail=f"未在当前{PLATFORM_LABELS[plat]}账号下找到红心/我喜欢歌单")
     try:
-        return _import_and_merge_playlists([int(liked["id"])], use_llm=use_llm)
+        return _import_and_merge_playlists(
+            [(plat, coerce_entity_id(liked["id"]))],
+            use_llm=use_llm,
+            default_platform=plat,
+        )
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"拉取红心歌单失败: {exc}")
 
@@ -2438,7 +2991,61 @@ def api_update_llm(body: LLMConfigBody):
     return {"ok": True, "enabled": new_cfg["enabled"], "has_key": bool(api_key)}
 
 
-# ---------- 网易云扫码登录与 Cookie / 插件一键直连 ----------
+# ---------- 多平台统一扫码登录与 Cookie / 插件一键直连（保留 /api/netease/* 兼容） ----------
+
+@app.get("/api/platforms/status")
+def api_platforms_status():
+    return {"accounts": {p: providers[p].get_login_status() for p in VALID_PLATFORMS}}
+
+
+@app.post("/api/auth/{platform}/qr/create")
+def api_platform_qr_create(
+    platform: str,
+    body: Optional[QrCreateBody] = Body(default=None),
+    qr_type: Optional[str] = Query(default=None),
+):
+    plat = normalize_platform_name(platform)
+    eff_type = qr_type or (body.qr_type if body and body.qr_type else None) or ("qq" if plat == "qq" else plat)
+    try:
+        return providers[plat].create_login_qr(qr_type=eff_type)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"申请{PLATFORM_LABELS[plat]}扫码二维码失败: {exc}")
+
+
+@app.get("/api/auth/{platform}/qr/check")
+def api_platform_qr_check(
+    platform: str,
+    key: Optional[str] = Query(default=None),
+    unikey: Optional[str] = Query(default=None),
+):
+    plat = normalize_platform_name(platform)
+    eff_key = (key or unikey or "").strip()
+    if not eff_key:
+        raise HTTPException(status_code=400, detail="缺少二维码 key 参数")
+    try:
+        return providers[plat].check_login_qr(eff_key)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"检查{PLATFORM_LABELS[plat]}扫码状态失败: {exc}")
+
+
+@app.post("/api/auth/{platform}/cookie_login")
+def api_platform_cookie_login(platform: str, body: CookieLoginBody):
+    plat = normalize_platform_name(platform)
+    try:
+        account = providers[plat].login_with_cookie(body.cookie)
+        return {"ok": True, "platform": plat, "account": account}
+    except (ValueError, PermissionError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"{PLATFORM_LABELS[plat]}凭证登录异常: {exc}")
+
+
+@app.post("/api/auth/{platform}/logout")
+def api_platform_logout(platform: str):
+    plat = normalize_platform_name(platform)
+    providers[plat].clear_session()
+    return {"ok": True, "platform": plat}
+
 
 @app.post("/api/netease/qr/create")
 def api_qr_create():
@@ -2473,14 +3080,25 @@ def api_logout():
     return {"ok": True}
 
 
-# ---------- 固定分类歌单同步（含 Move/Copy Diff、歌手打散洗牌、行内改名与 specialType == 5 红心保护） ----------
+# ---------- 固定分类歌单同步（支持跨平台映射、Move/Copy Diff、歌手打散洗牌与原喜欢歌单硬保护） ----------
+
+def _is_protected_liked_playlist(pl: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(pl, dict):
+        return False
+    return bool(
+        pl.get("is_liked")
+        or pl.get("specialType") == 5
+        or int(pl.get("dirid") or 0) == 201
+        or int(pl.get("listid") or 0) in (1, 2)
+    )
+
 
 def _collect_bucket_items(
     sort: str = "recent",
-) -> Tuple[Dict[str, Any], Dict[str, List[Dict[str, Any]]], Dict[int, Dict[str, Any]]]:
+) -> Tuple[Dict[str, Any], Dict[str, List[Dict[str, Any]]], Dict[str, Dict[str, Any]]]:
     cfg = store.get_buckets_config()
     all_items = _build_enriched_songs()
-    by_id = {it["id"]: it for it in all_items}
+    by_id = {str(it["id"]): it for it in all_items}
     grouped: Dict[str, List[Dict[str, Any]]] = {b["id"]: [] for b in (cfg.get("buckets") or [])}
     for it in all_items:
         bid = it["bucket_id"]
@@ -2491,7 +3109,7 @@ def _collect_bucket_items(
     return cfg, grouped, by_id
 
 
-def _collect_bucket_song_ids(sort: str = "recent") -> Tuple[Dict[str, Any], Dict[str, List[int]]]:
+def _collect_bucket_song_ids(sort: str = "recent") -> Tuple[Dict[str, Any], Dict[str, List[SongId]]]:
     cfg, grouped, _ = _collect_bucket_items(sort=sort)
     return cfg, {bid: [it["id"] for it in items] for bid, items in grouped.items()}
 
@@ -2501,51 +3119,69 @@ def api_sync_preview(
     privacy: bool = Query(default=True),
     mode: str = Query(default="copy"),
     sort: str = Query(default="recent"),
+    platform: str = Query(default="netease"),
 ):
-    status = provider.get_login_status()
+    plat = normalize_platform_name(platform)
+    target_prov = providers[plat]
+    status = target_prov.get_login_status()
     if not status.get("logged_in"):
-        raise HTTPException(status_code=401, detail="请先登录网易云音乐")
+        raise HTTPException(status_code=401, detail=f"请先登录{PLATFORM_LABELS[plat]}")
 
     cfg, grouped, by_id = _collect_bucket_items(sort=sort)
-    existing_playlists = provider.list_user_playlists()
+    existing_playlists = target_prov.list_user_playlists()
     by_name = {pl["name"]: pl for pl in existing_playlists}
 
     plan = []
     for b in cfg.get("buckets") or []:
         target_items = grouped.get(b["id"]) or []
-        target_ids = [it["id"] for it in target_items]
-        target_set = set(target_ids)
+        matched_refs, unmatched_items = resolve_songs_for_platform(
+            target_items, plat, allow_network_search=True
+        )
+        ref_by_target_id = {str(r["id"]): r for r in matched_refs}
+        target_ref_set = set(ref_by_target_id.keys())
         matched = by_name.get(b["name"])
-        if matched and matched.get("specialType") == 5:
+        unmatched_brief = [
+            {"id": u["id"], "name": u["name"], "artists": u["artists"]}
+            for u in unmatched_items[:50]
+        ]
+
+        if matched and _is_protected_liked_playlist(matched):
             plan.append(
                 {
                     "bucket_id": b["id"],
                     "name": b["name"],
                     "action": "blocked_liked",
                     "blocked": True,
-                    "block_reason": "安全拦截：该名称与「我喜欢的音乐」红心源歌单重名，禁止写入，请先改名",
+                    "block_reason": f"安全拦截：该名称与{PLATFORM_LABELS[plat]}「我喜欢/默认收藏」源歌单重名，禁止写入，请先改名",
                     "existing_playlist_id": matched["id"],
                     "existing_count": matched.get("trackCount", 0),
-                    "target_total": len(target_ids),
+                    "target_total": len(target_items),
+                    "matched_count": len(matched_refs),
+                    "unmatched_count": len(unmatched_items),
+                    "unmatched_songs": unmatched_brief,
                     "will_add": 0,
                     "will_remove": 0,
-                    "will_skip": len(target_ids),
+                    "will_skip": len(matched_refs),
                     "to_add_songs": [],
                     "to_remove_songs": [],
                     "privacy": bool(matched.get("privacy", 0) == 10),
                 }
             )
         elif matched:
-            existing_ids = provider.get_playlist_track_ids(matched["id"])
+            existing_ids = [str(x) for x in target_prov.get_playlist_track_ids(matched["id"])]
             existing_set = set(existing_ids)
-            to_add = [it for it in target_items if it["id"] not in existing_set]
-            to_remove_ids = [tid for tid in existing_ids if tid not in target_set] if mode == "move" else []
+            to_add_refs = [r for r in matched_refs if str(r["id"]) not in existing_set]
+            to_remove_ids = (
+                [tid for tid in existing_ids if tid not in target_ref_set]
+                if (mode == "move" and (matched_refs or not target_items))
+                else []
+            )
             to_remove_songs = []
             for tid in to_remove_ids[:120]:
                 info = by_id.get(tid)
                 to_remove_songs.append(
                     {
-                        "id": tid,
+                        "id": coerce_entity_id(tid),
                         "name": info["name"] if info else f"曲目 #{tid}",
                         "artists": info["artists"] if info else "非当前分类曲目",
                     }
@@ -2558,13 +3194,20 @@ def api_sync_preview(
                     "blocked": False,
                     "existing_playlist_id": matched["id"],
                     "existing_count": len(existing_ids),
-                    "target_total": len(target_ids),
-                    "will_add": len(to_add),
+                    "target_total": len(target_items),
+                    "matched_count": len(matched_refs),
+                    "unmatched_count": len(unmatched_items),
+                    "unmatched_songs": unmatched_brief,
+                    "will_add": len(to_add_refs),
                     "will_remove": len(to_remove_ids),
-                    "will_skip": len(target_ids) - len(to_add),
+                    "will_skip": len(matched_refs) - len(to_add_refs),
                     "to_add_songs": [
-                        {"id": s["id"], "name": s["name"], "artists": s["artists"]}
-                        for s in to_add[:120]
+                        {
+                            "id": r["id"],
+                            "name": r.get("name") or "",
+                            "artists": " / ".join(r.get("artists") or []) if isinstance(r.get("artists"), list) else str(r.get("artists") or ""),
+                        }
+                        for r in to_add_refs[:120]
                     ],
                     "to_remove_songs": to_remove_songs,
                     "privacy": bool(matched.get("privacy", 0) == 10),
@@ -2579,20 +3222,34 @@ def api_sync_preview(
                     "blocked": False,
                     "existing_playlist_id": None,
                     "existing_count": 0,
-                    "target_total": len(target_ids),
-                    "will_add": len(target_ids),
+                    "target_total": len(target_items),
+                    "matched_count": len(matched_refs),
+                    "unmatched_count": len(unmatched_items),
+                    "unmatched_songs": unmatched_brief,
+                    "will_add": len(matched_refs),
                     "will_remove": 0,
                     "will_skip": 0,
                     "to_add_songs": [
-                        {"id": s["id"], "name": s["name"], "artists": s["artists"]}
-                        for s in target_items[:120]
+                        {
+                            "id": r["id"],
+                            "name": r.get("name") or "",
+                            "artists": " / ".join(r.get("artists") or []) if isinstance(r.get("artists"), list) else str(r.get("artists") or ""),
+                        }
+                        for r in matched_refs[:120]
                     ],
                     "to_remove_songs": [],
                     "privacy": privacy,
                 }
             )
 
-    return {"account": status, "mode": mode, "sort": sort, "plan": plan}
+    return {
+        "platform": plat,
+        "platform_label": PLATFORM_LABELS[plat],
+        "account": status,
+        "mode": mode,
+        "sort": sort,
+        "plan": plan,
+    }
 
 
 def _run_sync_worker(
@@ -2601,19 +3258,23 @@ def _run_sync_worker(
     name_overrides: Optional[Dict[str, str]] = None,
     mode: str = "copy",
     sort: str = "recent",
+    platform: str = "netease",
 ) -> None:
     global _sync_state
     try:
-        cfg, grouped = _collect_bucket_song_ids(sort=sort)
+        plat = normalize_platform_name(platform)
+        target_prov = providers[plat]
+        cfg, grouped, _ = _collect_bucket_items(sort=sort)
         buckets = cfg.get("buckets") or []
         if bucket_ids:
             selected = set(bucket_ids)
             buckets = [b for b in buckets if b["id"] in selected]
         overrides = name_overrides or {}
 
-        existing_playlists = provider.list_user_playlists()
+        existing_playlists = target_prov.list_user_playlists()
         by_name = {pl["name"]: pl for pl in existing_playlists}
 
+        _sync_state["platform"] = plat
         _sync_state["total_buckets"] = len(buckets)
         _sync_state["done_buckets"] = 0
         _sync_state["results"] = []
@@ -2621,26 +3282,60 @@ def _run_sync_worker(
         for b in buckets:
             target_name = str(overrides.get(b["id"]) or "").strip() or b["name"]
             _sync_state["current_bucket"] = target_name
-            target_ids = grouped.get(b["id"]) or []
-            if not target_ids and mode != "move":
+            target_items = grouped.get(b["id"]) or []
+            if not target_items and mode != "move":
                 _sync_state["results"].append(
-                    {"name": target_name, "action": "跳过空分类", "added": 0, "removed": 0, "skipped": 0, "errors": []}
+                    {
+                        "name": target_name,
+                        "platform": plat,
+                        "action": "跳过空分类",
+                        "matched_count": 0,
+                        "unmatched_count": 0,
+                        "added": 0,
+                        "removed": 0,
+                        "skipped": 0,
+                        "errors": [],
+                    }
                 )
                 _sync_state["done_buckets"] += 1
                 continue
 
+            matched_refs, unmatched_items = resolve_songs_for_platform(
+                target_items, plat, allow_network_search=True
+            )
             matched = by_name.get(target_name)
-            if matched and matched.get("specialType") == 5:
+            if matched and _is_protected_liked_playlist(matched):
                 _sync_state["results"].append(
                     {
                         "bucket_id": b["id"],
                         "name": target_name,
+                        "platform": plat,
                         "playlist_id": matched["id"],
                         "action": "安全拦截",
+                        "matched_count": len(matched_refs),
+                        "unmatched_count": len(unmatched_items),
                         "added": 0,
                         "removed": 0,
-                        "skipped": len(target_ids),
-                        "errors": ["禁止向「我喜欢的音乐」源歌单（specialType=5）写入，请修改目标歌单名"],
+                        "skipped": len(matched_refs),
+                        "errors": [f"禁止向{PLATFORM_LABELS[plat]}「我喜欢/默认收藏」源歌单写入，请修改目标歌单名"],
+                    }
+                )
+                _sync_state["done_buckets"] += 1
+                continue
+
+            if target_items and not matched_refs:
+                _sync_state["results"].append(
+                    {
+                        "bucket_id": b["id"],
+                        "name": target_name,
+                        "platform": plat,
+                        "action": "未匹配到曲目",
+                        "matched_count": 0,
+                        "unmatched_count": len(unmatched_items),
+                        "added": 0,
+                        "removed": 0,
+                        "skipped": 0,
+                        "errors": [f"目标平台未搜索到匹配曲目（共 {len(unmatched_items)} 首未匹配）"],
                     }
                 )
                 _sync_state["done_buckets"] += 1
@@ -2649,31 +3344,44 @@ def _run_sync_worker(
             if matched:
                 pid = matched["id"]
                 if mode == "move":
-                    res = provider.replace_playlist_tracks(pid, target_ids)
+                    res = target_prov.replace_playlist_tracks(pid, matched_refs)
                     action = f"严格对齐（+{res['added']} / -{res['removed']}）"
                 else:
-                    res = provider.sync_tracks_incremental(pid, target_ids)
+                    res = target_prov.sync_tracks_incremental(pid, matched_refs)
                     action = "增量追加"
             else:
-                if not target_ids:
+                if not matched_refs:
                     _sync_state["results"].append(
-                        {"name": target_name, "action": "跳过空分类", "added": 0, "removed": 0, "skipped": 0, "errors": []}
+                        {
+                            "name": target_name,
+                            "platform": plat,
+                            "action": "跳过空分类",
+                            "matched_count": 0,
+                            "unmatched_count": len(unmatched_items),
+                            "added": 0,
+                            "removed": 0,
+                            "skipped": 0,
+                            "errors": [],
+                        }
                     )
                     _sync_state["done_buckets"] += 1
                     continue
-                created = provider.create_playlist(target_name, privacy=privacy)
+                created = target_prov.create_playlist(target_name, privacy=privacy)
                 pid = created["id"]
-                by_name[target_name] = {"id": pid, "name": target_name, "specialType": 0}
+                by_name[target_name] = {"id": pid, "name": target_name, "specialType": 0, "is_liked": False}
                 action = "新建隐私歌单" if privacy else "新建公开歌单"
                 time.sleep(0.6)
-                res = provider.sync_tracks_incremental(pid, target_ids)
+                res = target_prov.sync_tracks_incremental(pid, matched_refs)
 
             _sync_state["results"].append(
                 {
                     "bucket_id": b["id"],
                     "name": target_name,
+                    "platform": plat,
                     "playlist_id": pid,
                     "action": action,
+                    "matched_count": len(matched_refs),
+                    "unmatched_count": len(unmatched_items),
                     "added": res["added"],
                     "removed": res.get("removed", 0),
                     "skipped": res["skipped"],
@@ -2692,9 +3400,10 @@ def _run_sync_worker(
 
 @app.post("/api/sync/execute")
 def api_sync_execute(body: SyncExecuteBody):
-    status = provider.get_login_status()
+    plat = normalize_platform_name(body.platform)
+    status = providers[plat].get_login_status()
     if not status.get("logged_in"):
-        raise HTTPException(status_code=401, detail="请先登录网易云音乐")
+        raise HTTPException(status_code=401, detail=f"请先登录{PLATFORM_LABELS[plat]}")
 
     with _sync_lock:
         if _sync_state["running"]:
@@ -2702,6 +3411,7 @@ def api_sync_execute(body: SyncExecuteBody):
         _sync_state.update(
             {
                 "running": True,
+                "platform": plat,
                 "started_at": int(time.time()),
                 "finished_at": None,
                 "current_bucket": "准备中...",
@@ -2714,63 +3424,82 @@ def api_sync_execute(body: SyncExecuteBody):
 
     threading.Thread(
         target=_run_sync_worker,
-        args=(body.privacy, body.bucket_ids, body.name_overrides, body.mode, body.sort),
+        args=(body.privacy, body.bucket_ids, body.name_overrides, body.mode, body.sort, plat),
         daemon=True,
     ).start()
-    return {"ok": True}
+    return {"ok": True, "platform": plat}
 
 
-def _run_custom_sync_worker(body: CustomSyncBody, track_ids: List[int]) -> None:
+def _run_custom_sync_worker(body: CustomSyncBody, target_items: List[Dict[str, Any]]) -> None:
     global _sync_state
     try:
+        plat = normalize_platform_name(body.platform)
+        target_prov = providers[plat]
         name = body.playlist_name.strip() or "随心听"
+        _sync_state["platform"] = plat
         _sync_state["total_buckets"] = 1
         _sync_state["done_buckets"] = 0
         _sync_state["current_bucket"] = name
 
-        existing_playlists = provider.list_user_playlists()
+        matched_refs, unmatched_items = resolve_songs_for_platform(
+            target_items, plat, allow_network_search=True
+        )
+        if not matched_refs:
+            raise RuntimeError(f"在{PLATFORM_LABELS[plat]}未匹配到可写入曲目（未匹配 {len(unmatched_items)} 首）")
+
+        existing_playlists = target_prov.list_user_playlists()
         by_name = {pl["name"]: pl for pl in existing_playlists}
         matched = by_name.get(name)
 
-        if matched and matched.get("specialType") == 5:
-            raise RuntimeError("安全拦截：禁止直接修改「我喜欢的音乐」源歌单！")
+        if matched and _is_protected_liked_playlist(matched):
+            raise RuntimeError(f"安全拦截：禁止直接修改{PLATFORM_LABELS[plat]}「我喜欢/默认收藏」源歌单！")
 
         if matched:
             pid = matched["id"]
             if body.mode == "replace":
-                res = provider.replace_playlist_tracks(pid, track_ids)
+                res = target_prov.replace_playlist_tracks(pid, matched_refs)
                 _sync_state["results"] = [
                     {
                         "name": name,
+                        "platform": plat,
                         "playlist_id": pid,
                         "action": f"差量刷新（新增 {res['added']} 首，清理多余旧曲 {res['removed']} 首）",
+                        "matched_count": len(matched_refs),
+                        "unmatched_count": len(unmatched_items),
                         "added": res["added"],
+                        "removed": res.get("removed", 0),
                         "skipped": res.get("skipped", 0),
                         "errors": res["errors"],
                     }
                 ]
             else:
-                res = provider.sync_tracks_incremental(pid, track_ids)
+                res = target_prov.sync_tracks_incremental(pid, matched_refs)
                 _sync_state["results"] = [
                     {
                         "name": name,
+                        "platform": plat,
                         "playlist_id": pid,
                         "action": "增量追加至已有歌单",
+                        "matched_count": len(matched_refs),
+                        "unmatched_count": len(unmatched_items),
                         "added": res["added"],
                         "skipped": res["skipped"],
                         "errors": res["errors"],
                     }
                 ]
         else:
-            created = provider.create_playlist(name, privacy=body.privacy)
+            created = target_prov.create_playlist(name, privacy=body.privacy)
             pid = created["id"]
             time.sleep(0.6)
-            res = provider.sync_tracks_incremental(pid, track_ids)
+            res = target_prov.sync_tracks_incremental(pid, matched_refs)
             _sync_state["results"] = [
                 {
                     "name": name,
+                    "platform": plat,
                     "playlist_id": pid,
                     "action": "新建隐私歌单" if body.privacy else "新建公开歌单",
+                    "matched_count": len(matched_refs),
+                    "unmatched_count": len(unmatched_items),
                     "added": res["added"],
                     "skipped": res["skipped"],
                     "errors": res["errors"],
@@ -2787,9 +3516,10 @@ def _run_custom_sync_worker(body: CustomSyncBody, track_ids: List[int]) -> None:
 
 @app.post("/api/sync/custom")
 def api_sync_custom(body: CustomSyncBody):
-    status = provider.get_login_status()
+    plat = normalize_platform_name(body.platform)
+    status = providers[plat].get_login_status()
     if not status.get("logged_in"):
-        raise HTTPException(status_code=401, detail="请先登录网易云音乐")
+        raise HTTPException(status_code=401, detail=f"请先登录{PLATFORM_LABELS[plat]}")
 
     all_items = _build_enriched_songs()
     spec = normalize_filter_spec(body.model_dump())
@@ -2800,14 +3530,13 @@ def api_sync_custom(body: CustomSyncBody):
     if not matched:
         raise HTTPException(status_code=400, detail="当前筛选条件没有匹配到任何歌曲")
 
-    track_ids = [it["id"] for it in matched]
-
     with _sync_lock:
         if _sync_state["running"]:
             raise HTTPException(status_code=409, detail="已有同步任务正在执行中，请稍候")
         _sync_state.update(
             {
                 "running": True,
+                "platform": plat,
                 "started_at": int(time.time()),
                 "finished_at": None,
                 "current_bucket": body.playlist_name,
@@ -2818,8 +3547,8 @@ def api_sync_custom(body: CustomSyncBody):
             }
         )
 
-    threading.Thread(target=_run_custom_sync_worker, args=(body, track_ids), daemon=True).start()
-    return {"ok": True, "count": len(track_ids), "playlist_name": body.playlist_name}
+    threading.Thread(target=_run_custom_sync_worker, args=(body, matched), daemon=True).start()
+    return {"ok": True, "platform": plat, "count": len(matched), "playlist_name": body.playlist_name}
 
 
 @app.get("/api/sync/status")
@@ -2870,6 +3599,7 @@ def api_export_filtered(
     confidence: str = Query(default="all"),
     artist: str = Query(default=""),
     source_playlist: str = Query(default=""),
+    source_platform: Optional[str] = Query(default=None),
     q: str = Query(default=""),
     sort: str = Query(default="recent"),
 ):
@@ -2898,6 +3628,7 @@ def api_export_filtered(
             "confidence": confidence,
             "artist": artist,
             "source_playlist": source_playlist,
+            "source_platform": source_platform,
             "q": q,
         }
     )
@@ -2920,28 +3651,36 @@ def api_scan_privileges():
     if not songs:
         raise HTTPException(status_code=400, detail="尚未导入歌单")
     try:
-        track_ids = [int(s["id"]) for s in songs]
-        play_map = provider.fetch_song_playable_map(track_ids)
+        ne_ids: List[int] = []
         for s in songs:
-            info = play_map.get(int(s["id"]))
-            if info is not None:
-                s["fee"] = info["fee"]
-                s["playable"] = info["playable"]
-        ws["songs"] = songs
-        ws["updated_at"] = int(time.time())
-        store.save_workspace(ws)
-        # 若为单歌单工作区，同步更新单歌单缓存文件
-        src_pls = ws.get("source_playlists") or []
-        if ws.get("mode") == "single" and len(src_pls) == 1:
-            single_pl = store.get_playlist(src_pls[0]["id"])
-            if isinstance(single_pl, dict) and single_pl.get("songs"):
-                for s in single_pl["songs"]:
-                    info = play_map.get(int(s["id"]))
+            ne_id = _extract_netease_id_for_song(s)
+            if ne_id is not None:
+                ne_ids.append(ne_id)
+        play_map = provider.fetch_song_playable_map(ne_ids) if ne_ids else {}
+        if play_map:
+            for s in songs:
+                ne_id = _extract_netease_id_for_song(s)
+                if ne_id is not None and (s.get("platform") or infer_platform_from_id(s["id"])) == "netease":
+                    info = play_map.get(ne_id)
                     if info is not None:
                         s["fee"] = info["fee"]
                         s["playable"] = info["playable"]
-                single_pl["updated_at"] = ws["updated_at"]
-                store.save_playlist(single_pl)
+            ws["songs"] = songs
+            ws["updated_at"] = int(time.time())
+            store.save_workspace(ws)
+            src_pls = ws.get("source_playlists") or []
+            if ws.get("mode") == "single" and len(src_pls) == 1:
+                single_pl = store.get_playlist(src_pls[0]["id"])
+                if isinstance(single_pl, dict) and single_pl.get("songs"):
+                    for s in single_pl["songs"]:
+                        ne_id = _extract_netease_id_for_song(s)
+                        if ne_id is not None:
+                            info = play_map.get(ne_id)
+                            if info is not None:
+                                s["fee"] = info["fee"]
+                                s["playable"] = info["playable"]
+                    single_pl["updated_at"] = ws["updated_at"]
+                    store.save_playlist(single_pl)
         report = compute_health_report()
         return {
             "ok": True,
@@ -2955,18 +3694,20 @@ def api_scan_privileges():
 
 @app.post("/api/sync/grey_playlist")
 def api_sync_grey_playlist(body: GreySyncBody):
-    status = provider.get_login_status()
+    plat = normalize_platform_name(body.platform)
+    status = providers[plat].get_login_status()
     if not status.get("logged_in"):
-        raise HTTPException(status_code=401, detail="请先登录网易云音乐")
+        raise HTTPException(status_code=401, detail=f"请先登录{PLATFORM_LABELS[plat]}")
     report = compute_health_report()
-    grey_ids = [s["id"] for s in report["grey_songs"]]
-    if not grey_ids:
+    grey_items = report["grey_songs"]
+    if not grey_items:
         raise HTTPException(status_code=400, detail="当前未检测到变灰无版权歌曲（可先点击「扫描版权状态」）")
 
     custom_body = CustomSyncBody(
         playlist_name=body.playlist_name.strip() or "灰歌待复活",
         mode=body.mode,
         privacy=body.privacy,
+        platform=plat,
     )
     with _sync_lock:
         if _sync_state["running"]:
@@ -2974,6 +3715,7 @@ def api_sync_grey_playlist(body: GreySyncBody):
         _sync_state.update(
             {
                 "running": True,
+                "platform": plat,
                 "started_at": int(time.time()),
                 "finished_at": None,
                 "current_bucket": custom_body.playlist_name,
@@ -2984,9 +3726,9 @@ def api_sync_grey_playlist(body: GreySyncBody):
             }
         )
     threading.Thread(
-        target=_run_custom_sync_worker, args=(custom_body, grey_ids), daemon=True
+        target=_run_custom_sync_worker, args=(custom_body, grey_items), daemon=True
     ).start()
-    return {"ok": True, "count": len(grey_ids), "playlist_name": custom_body.playlist_name}
+    return {"ok": True, "platform": plat, "count": len(grey_items), "playlist_name": custom_body.playlist_name}
 
 
 # ---------- 听歌画像大盘 ----------
@@ -3033,34 +3775,43 @@ def api_archaeology_draw(body: ArchaeologyDrawBody):
     }
 
 
-def _run_archaeology_sync_worker(body: CustomSyncBody, track_ids: List[int]) -> None:
+def _run_archaeology_sync_worker(body: CustomSyncBody, selected_items: List[Dict[str, Any]]) -> None:
     """执行考古歌单同步，仅在同步无报错后记录已抽历史，避免失败或 409 时提前消耗候选池。"""
-    _run_custom_sync_worker(body, track_ids)
+    _run_custom_sync_worker(body, selected_items)
     results = _sync_state.get("results") or []
     has_err = bool(_sync_state.get("error")) or any(bool(r.get("errors")) for r in results)
     if not has_err and results:
         hist = store.get_archaeology_history()
         now = int(time.time())
-        for sid in track_ids:
+        source_ids = [coerce_entity_id(it["id"]) for it in selected_items]
+        for sid in source_ids:
             hist["drawn"][str(sid)] = now
-        hist["last_batch"] = [int(x) for x in track_ids]
+        hist["last_batch"] = source_ids
         hist["updated_at"] = now
         store.save_archaeology_history(hist)
 
 
 @app.post("/api/archaeology/sync")
 def api_archaeology_sync(body: ArchaeologySyncBody):
-    status = provider.get_login_status()
+    plat = normalize_platform_name(body.platform)
+    status = providers[plat].get_login_status()
     if not status.get("logged_in"):
-        raise HTTPException(status_code=401, detail="请先登录网易云音乐")
+        raise HTTPException(status_code=401, detail=f"请先登录{PLATFORM_LABELS[plat]}")
     if not body.song_ids:
         raise HTTPException(status_code=400, detail="请先抽取考古曲目")
+
+    all_items = _build_enriched_songs()
+    by_id = {str(it["id"]): it for it in all_items}
+    selected_items = [by_id[str(x)] for x in body.song_ids if str(x) in by_id]
+    if not selected_items:
+        raise HTTPException(status_code=400, detail="未在当前工作区中找到对应的考古曲目")
 
     now = int(time.time())
     custom_body = CustomSyncBody(
         playlist_name=body.playlist_name.strip() or "每日考古",
         mode="replace",
         privacy=body.privacy,
+        platform=plat,
     )
     with _sync_lock:
         if _sync_state["running"]:
@@ -3068,6 +3819,7 @@ def api_archaeology_sync(body: ArchaeologySyncBody):
         _sync_state.update(
             {
                 "running": True,
+                "platform": plat,
                 "started_at": now,
                 "finished_at": None,
                 "current_bucket": custom_body.playlist_name,
@@ -3079,10 +3831,10 @@ def api_archaeology_sync(body: ArchaeologySyncBody):
         )
     threading.Thread(
         target=_run_archaeology_sync_worker,
-        args=(custom_body, [int(x) for x in body.song_ids]),
+        args=(custom_body, selected_items),
         daemon=True,
     ).start()
-    return {"ok": True, "count": len(body.song_ids), "playlist_name": custom_body.playlist_name}
+    return {"ok": True, "platform": plat, "count": len(selected_items), "playlist_name": custom_body.playlist_name}
 
 
 @app.post("/api/archaeology/reset")
@@ -3111,7 +3863,9 @@ def api_list_smart_playlists():
 def api_save_smart_playlist(body: SmartPlaylistSaveBody):
     if not body.name.strip():
         raise HTTPException(status_code=400, detail="智能歌单名称不能为空")
-    saved = store.upsert_smart_playlist(body.model_dump())
+    payload = body.model_dump()
+    payload["platform"] = normalize_platform_name(body.platform)
+    saved = store.upsert_smart_playlist(payload)
     return {"ok": True, "item": saved}
 
 
@@ -3123,42 +3877,80 @@ def api_delete_smart_playlist(sp_id: str):
     return {"ok": True}
 
 
-def _run_smart_playlists_worker(targets: List[Dict[str, Any]]) -> None:
+def _run_smart_playlists_worker(targets: List[Dict[str, Any]], override_platform: Optional[str] = None) -> None:
     global _sync_state
     try:
         all_items = _build_enriched_songs()
-        existing_playlists = provider.list_user_playlists()
-        by_name = {pl["name"]: pl for pl in existing_playlists}
+        by_name_per_plat: Dict[str, Dict[str, Dict[str, Any]]] = {}
         _sync_state["total_buckets"] = len(targets)
         _sync_state["done_buckets"] = 0
         _sync_state["results"] = []
 
         for sp in targets:
             name = sp["name"]
+            plat = normalize_platform_name(override_platform or sp.get("platform") or "netease")
+            target_prov = providers[plat]
+            if plat not in by_name_per_plat:
+                by_name_per_plat[plat] = {pl["name"]: pl for pl in target_prov.list_user_playlists()}
+            by_name = by_name_per_plat[plat]
+
+            _sync_state["platform"] = plat
             _sync_state["current_bucket"] = name
             spec = normalize_filter_spec(sp.get("filters") or {})
             matched = [it for it in all_items if matches_filters(it, spec)]
             matched = sort_song_items(matched, sp.get("sort") or "recent")
             if sp.get("limit"):
                 matched = matched[: int(sp["limit"])]
-            track_ids = [it["id"] for it in matched]
-            if not track_ids:
+            if not matched:
                 _sync_state["results"].append(
-                    {"name": name, "action": "跳过空结果", "added": 0, "removed": 0, "skipped": 0, "errors": []}
+                    {
+                        "name": name,
+                        "platform": plat,
+                        "action": "跳过空结果",
+                        "matched_count": 0,
+                        "unmatched_count": 0,
+                        "added": 0,
+                        "removed": 0,
+                        "skipped": 0,
+                        "errors": [],
+                    }
                 )
                 _sync_state["done_buckets"] += 1
                 continue
 
+            matched_refs, unmatched_items = resolve_songs_for_platform(
+                matched, plat, allow_network_search=True
+            )
             matched_pl = by_name.get(name)
-            if matched_pl and matched_pl.get("specialType") == 5:
+            if matched_pl and _is_protected_liked_playlist(matched_pl):
                 _sync_state["results"].append(
                     {
                         "name": name,
+                        "platform": plat,
                         "action": "安全拦截",
+                        "matched_count": len(matched_refs),
+                        "unmatched_count": len(unmatched_items),
                         "added": 0,
                         "removed": 0,
-                        "skipped": len(track_ids),
-                        "errors": ["禁止修改「我喜欢的音乐」红心源歌单"],
+                        "skipped": len(matched_refs),
+                        "errors": [f"禁止修改{PLATFORM_LABELS[plat]}「我喜欢/默认收藏」源歌单"],
+                    }
+                )
+                _sync_state["done_buckets"] += 1
+                continue
+
+            if not matched_refs:
+                _sync_state["results"].append(
+                    {
+                        "name": name,
+                        "platform": plat,
+                        "action": "未匹配到曲目",
+                        "matched_count": 0,
+                        "unmatched_count": len(unmatched_items),
+                        "added": 0,
+                        "removed": 0,
+                        "skipped": 0,
+                        "errors": [f"目标平台未搜索到匹配曲目（未匹配 {len(unmatched_items)} 首）"],
                     }
                 )
                 _sync_state["done_buckets"] += 1
@@ -3167,24 +3959,27 @@ def _run_smart_playlists_worker(targets: List[Dict[str, Any]]) -> None:
             if matched_pl:
                 pid = matched_pl["id"]
                 if (sp.get("mode") or "replace") == "replace":
-                    res = provider.replace_playlist_tracks(pid, track_ids)
+                    res = target_prov.replace_playlist_tracks(pid, matched_refs)
                     action = f"差量刷新（+{res['added']} / -{res['removed']}）"
                 else:
-                    res = provider.sync_tracks_incremental(pid, track_ids)
+                    res = target_prov.sync_tracks_incremental(pid, matched_refs)
                     action = "增量追加"
             else:
-                created = provider.create_playlist(name, privacy=bool(sp.get("privacy", True)))
+                created = target_prov.create_playlist(name, privacy=bool(sp.get("privacy", True)))
                 pid = created["id"]
-                by_name[name] = {"id": pid, "name": name, "specialType": 0}
+                by_name[name] = {"id": pid, "name": name, "specialType": 0, "is_liked": False}
                 time.sleep(0.6)
-                res = provider.sync_tracks_incremental(pid, track_ids)
+                res = target_prov.sync_tracks_incremental(pid, matched_refs)
                 action = "新建隐私歌单" if sp.get("privacy", True) else "新建公开歌单"
 
             _sync_state["results"].append(
                 {
                     "name": name,
+                    "platform": plat,
                     "playlist_id": pid,
                     "action": action,
+                    "matched_count": len(matched_refs),
+                    "unmatched_count": len(unmatched_items),
                     "added": res["added"],
                     "removed": res.get("removed", 0),
                     "skipped": res["skipped"],
@@ -3203,19 +3998,27 @@ def _run_smart_playlists_worker(targets: List[Dict[str, Any]]) -> None:
 
 @app.post("/api/smart_playlists/sync")
 def api_sync_smart_playlists(body: SmartPlaylistSyncBody):
-    status = provider.get_login_status()
-    if not status.get("logged_in"):
-        raise HTTPException(status_code=401, detail="请先登录网易云音乐")
+    override_plat = normalize_platform_name(body.platform) if body.platform else None
     all_sps = store.get_smart_playlists()
     targets = [sp for sp in all_sps if sp["id"] in set(body.ids)] if body.ids else all_sps
     if not targets:
         raise HTTPException(status_code=400, detail="没有可同步的智能歌单")
+
+    required_plats = {
+        normalize_platform_name(override_plat or sp.get("platform") or "netease")
+        for sp in targets
+    }
+    for rp in required_plats:
+        if not providers[rp].get_login_status().get("logged_in"):
+            raise HTTPException(status_code=401, detail=f"请先登录{PLATFORM_LABELS[rp]}")
+
     with _sync_lock:
         if _sync_state["running"]:
             raise HTTPException(status_code=409, detail="已有同步任务正在执行中，请稍候")
         _sync_state.update(
             {
                 "running": True,
+                "platform": override_plat or "netease",
                 "started_at": int(time.time()),
                 "finished_at": None,
                 "current_bucket": targets[0]["name"],
@@ -3225,7 +4028,9 @@ def api_sync_smart_playlists(body: SmartPlaylistSyncBody):
                 "error": None,
             }
         )
-    threading.Thread(target=_run_smart_playlists_worker, args=(targets,), daemon=True).start()
+    threading.Thread(
+        target=_run_smart_playlists_worker, args=(targets, override_plat), daemon=True
+    ).start()
     return {"ok": True, "count": len(targets)}
 
 
@@ -3243,8 +4048,16 @@ def api_wiki_enrich(body: WikiEnrichBody):
     missing = sum(
         1
         for s in songs
-        if str(s["id"]) not in wiki_cache
-        or (body.retry_empty and isinstance(wiki_cache.get(str(s["id"])), dict) and wiki_cache[str(s["id"])].get("empty"))
+        if _extract_netease_id_for_song(s) is not None
+        and (
+            str(s["id"]) not in wiki_cache
+            or str((wiki_cache.get(str(s["id"])) or {}).get("source") or "").endswith("_native")
+            or (
+                body.retry_empty
+                and isinstance(wiki_cache.get(str(s["id"])), dict)
+                and wiki_cache[str(s["id"])].get("empty")
+            )
+        )
     )
 
     already_cached_reclassified: Optional[int] = None
